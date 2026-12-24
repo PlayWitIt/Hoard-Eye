@@ -1,5 +1,6 @@
 package com.greysworkshop.hoardeye.mixin;
 
+import com.greysworkshop.hoardeye.BoxGrab;
 import com.greysworkshop.hoardeye.BoxPicker;
 import net.minecraft.client.Mouse;
 import net.minecraft.client.input.MouseInput;
@@ -19,5 +20,11 @@ public abstract class MouseMixin {
 	@Inject(method = "onMouseScroll", at = @At("HEAD"), cancellable = true)
 	private void hoardeye$scroll(long window, double horizontal, double vertical, CallbackInfo ci) {
 		if (BoxPicker.rawMouseScroll(window, vertical)) ci.cancel();
+	}
+
+	/** While the box bot runs, the mouse doesn't turn you: it aims every click, and a fussy server checks where you look. */
+	@Inject(method = "updateMouse", at = @At("HEAD"), cancellable = true)
+	private void hoardeye$holdLook(double timeDelta, CallbackInfo ci) {
+		if (BoxGrab.locksLook()) ci.cancel();
 	}
 }

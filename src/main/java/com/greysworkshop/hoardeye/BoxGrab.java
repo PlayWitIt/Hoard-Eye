@@ -1,45 +1,47 @@
 package com.greysworkshop.hoardeye;
 
+import com.greysworkshop.hoardeye.mixin.InteractionManagerAccessor;
+import com.greysworkshop.hoardeye.mixin.MinecraftClientInvoker;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.ShulkerBoxBlock;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.font.TextRenderer;
-import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ingame.InventoryScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
 import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.BundleContentsComponent;
+import net.minecraft.component.type.ContainerComponent;
 import net.minecraft.enchantment.Enchantment;
 import net.minecraft.enchantment.Enchantments;
+import net.minecraft.entity.Entity;
 import net.minecraft.entity.ItemEntity;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.fluid.FluidState;
-import net.minecraft.inventory.SimpleInventory;
+import net.minecraft.item.BlockItem;
 import net.minecraft.item.BundleItem;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.network.packet.c2s.play.BundleItemSelectedC2SPacket;
-import net.minecraft.network.packet.c2s.play.ClickSlotC2SPacket;
-import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
-import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraft.registry.Registries;
 import net.minecraft.registry.entry.RegistryEntry;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.ScreenHandlerType;
 import net.minecraft.screen.ShulkerBoxScreenHandler;
-import net.minecraft.screen.sync.ItemStackHash;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
+import net.minecraft.util.ActionResult;
 import net.minecraft.util.Formatting;
 import net.minecraft.util.Hand;
+import net.minecraft.util.PlayerInput;
+import net.minecraft.util.collection.DefaultedList;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
@@ -50,32 +52,57 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.util.shape.VoxelShapes;
 import net.minecraft.world.RaycastContext;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
- * The bot behind {@link BoxPicker}. A shulker box can only be opened as a placed block, so: move it out of the chest,
- * set it down at your feet, open it, take what was picked, break it, pick it up and put it back in the same slot.
- * It waits on what the server actually did at every step rather than on fixed delays, so it works at any ping, and
- * whatever goes wrong it goes on to get the box back and says plainly where it is.
+ * The bot behind {@link BoxPicker}. A shulker box can only be opened as a placed block, so it takes the box out of its
+ * container, sets it down at your feet, opens it, does the planned moves, breaks it, picks it up and puts it back in
+ * the very slot it came from.
  *
- * <p>Normally each action waits its turn, at a speed set against the fastest a person could do them, and the box isn't
- * broken until the server has confirmed the items really arrived. That's what makes it dependable on a real server.
+ * <p>It's a state machine in which no step starts until the server has confirmed the one before. It never goes on a
+ * timer and never assumes a click worked:
+ * <ol>
+ * <li><b>{@link Step#RETRIEVE}</b>: the container is open and its contents have arrived; the box is swapped into a
+ * hotbar slot; a {@linkplain ServerSync#barrier barrier} brings back the server's own copy of the screen, and only if
+ * that copy has the box in that slot, the old slot empty and nothing on the cursor does it go on.
+ * <li><b>{@link Step#PLACE}</b>: a spot that's clear, solid underneath and in reach; the view turns to it one tick
+ * before the click so the server has seen where you're looking; then it waits for the server's acknowledgement of the
+ * placement, after which the client shows the server's block, not its own guess. Only a box there counts.
+ * <li><b>{@link Step#OPEN}</b>: a right-click on the confirmed box, then wait. The screen opening and its contents
+ * both arrive before the click's acknowledgement, so an acknowledgement with no screen means "refused", and it tries
+ * again straight away, aiming somewhere else on the box, a few times, backing off a little each time.
+ * <li><b>{@link Step#TRANSFER}</b>: the moves, in batches; after each, a barrier, and the server's copy is checked
+ * slot by slot against what should now be where. Short? Again from what's really there. Something on the cursor?
+ * Put down before anything else.
+ * <li><b>{@link Step#CLOSE}</b> and <b>{@link Step#BREAK}</b>: shut only with an empty cursor (the server drops a
+ * cursor stack it can't fit when a screen shuts) and a free slot for the box to come back to; break; wait for the
+ * acknowledgement, and only a block gone on the server counts.
+ * <li><b>{@link Step#COLLECT}</b>: until the server puts a box with exactly the contents it was closed with into the
+ * inventory. Somebody else picking it up is reported by name.
+ * <li><b>{@link Step#REOPEN}</b> and <b>{@link Step#PUT_BACK}</b>: open the container it came from, check that what
+ * opened is that container and has arrived, put the box in its slot, and wait for the server's copy to show it there.
+ * </ol>
  *
- * <p>With Instant switched on it doesn't wait at all up to the break: packets arrive in the order they're sent, so the move, place,
- * open, take, close and break all go in one burst and the server does them in one tick, at any ping. The screen the
- * server opens for the box is known ahead of time (its number just counts up), so the clicks can be sent before the
- * answer comes back; that answer is thrown away when it arrives. After that the box is on the ground only for the
- * server's own pickup delay, during which nobody at all can pick it up. If a burst doesn't work on some server the bot
- * still gets the box back, and from then on uses the step-by-step way.
+ * <p>Fast is fine, but only as fast as the confirmations come: each step goes the moment the last one is confirmed
+ * (with Instant, with no pause between moves either), so it works at any ping and on a lagging server. If something
+ * keeps failing it doesn't just stop: it gets the box back, and if even that can't be done it says plainly where the
+ * box is. While it runs it holds the controls, so a stray key can't throw the box in your hand away or walk you off.
  */
 public final class BoxGrab {
-	enum Step { IDLE, SNEAK, PLACE, OPEN, TAKE, BUNDLES, STORE, TIDY, ARRANGE, CHECK, BREAK, COLLECT, REOPEN, PUT_BACK, SETTLE, ARRANGE_INV }
+	/** The run, in order. Each step only lets the next one start once the server has confirmed it. */
+	enum Step { IDLE, RETRIEVE, PLACE, OPEN, TRANSFER, CLOSE, BREAK, COLLECT, REOPEN, PUT_BACK, ARRANGE_INV }
+
+	/** Within a step: lining up, the action itself, and waiting on the server's answer to it. */
+	private enum Stage { PREPARE, AIM, ACT, CONFIRM, VERIFY }
 
 	private enum Phase { TAKE, BUNDLES, STORE, TIDY, ARRANGE }
 
@@ -90,42 +117,123 @@ public final class BoxGrab {
 			int[] want, BlockPos container, int containerSlots, boolean fromInventoryScreen, List<ItemStack> deposits, boolean tidy, boolean loose,
 			List<BundlePick> bundlePicks, Map<Integer, ItemStack> pins) {}
 
-	private static final double REACH = 4.4;
+	// ---- Tuning ----
+
 	/** Most clicks sent in one tick, so a big pick can't trip a server's packet limit. */
 	private static final int CLICK_BUDGET = 40;
 	/** A fast player clicks about ten times a second, so one action is 100 ms. At the default 2x the bot does one a tick. */
 	private static final double HUMAN_ACTION_TICKS = 2;
-	private static final int MAX_TAKE_TRIES = 4;
-	private static final int OPEN_RETRY = 100, OPEN_TIMEOUT = 200, COLLECT_TIMEOUT = 200, REOPEN_TIMEOUT = 400;
+	private static final int MAX_TAKE_TRIES = 4, MAX_SPOTS = 4, MAX_OPEN_TRIES = 6, MAX_BREAK_TRIES = 5, MAX_REOPEN_TRIES = 12, MAX_FIXES = 3;
+	/** The longest any step waits on a server that has stopped answering before it stops and says where everything is: 30 s. */
+	private static final int GIVE_UP = 600;
+	private static final int OPEN_TIMEOUT = 300, BREAK_TIMEOUT = 600, REOPEN_TIMEOUT = 400;
+	/** How long the drop may be out of sight after the break before it counts as gone, and how long picking it up may take. */
+	private static final int DROP_UNSEEN = 100, COLLECT_TIMEOUT = 400;
+	/** How far the bot will walk back to a box it was pushed away from. Further than that and it stops and says where it is. */
+	private static final double WALK_LIMIT = 6;
+	private static final long USE_ANSWER_MS = 10_000;
+
+	// ---- The run ----
 
 	private static Step step = Step.IDLE;
+	private static Stage stage = Stage.PREPARE;
+	/** Ticks in this step, in this stage of it, and in the whole run. */
+	private static int ticks, stageTicks, totalTicks;
 	private static Request request;
-	private static int ticks, totalTicks, boxOutTick, hotbar, savedSelected, nextWant, spotIndex;
+	private static int hotbar, savedSelected;
 	private static float savedYaw, savedPitch;
-	private static BlockPos spot;
-	private static List<BlockPos> triedSpots = new ArrayList<>();
+	/** Where you stood when this began, within reach of the container: where to go back to. */
+	private static Vec3d standAt;
 	private static Item boxItem;
 	private static Text boxName;
-	/** Inventory slots that already held this kind of box, so the one coming back can be told from them. */
-	private static Set<Integer> otherBoxes = new HashSet<>();
+	private static BlockPos spot;
+	private static final List<BlockPos> triedSpots = new ArrayList<>();
 	/** Moves to undo at the end: inventory slot, swapped with the hotbar slot. Last in, first undone. */
 	private static final List<int[]> swaps = new ArrayList<>();
 	private static Map<Item, Integer> before = new LinkedHashMap<>();
 	private static final List<String> notes = new ArrayList<>();
-	private static boolean breaking, attacked, walking, opened, claimedBack, hadBox, clicked;
-	private static int settleTicks, boxBackTick, putBackTries;
-	/** This run went in one burst; the answer to its open is still on its way; it asked the server for the truth. */
-	private static boolean burstRun, swallowOpen, resynced;
-	/** Off once a burst has failed on this server. */
-	private static boolean burstWorks = true;
-	private static int predictedSync, lastSync, boxInHandTick;
-	/** When the next action may go, in ticks of this run; how long each action takes at the chosen speed. */
+	/** The question to the server this step is waiting on, and the block action whose acknowledgement it waits for. */
+	private static ServerSync.Barrier barrier;
+	private static int seq = -1;
+	/** The block action a catch-up request was sent about, because its acknowledgement was overdue. */
+	private static int barrierFor = -1;
+	/** Anything the server sends after this is an answer to what the step just did. */
+	private static long mark;
+	/** Clicks sent so far, and how many of them the last answered barrier came after: equal means nothing is unconfirmed. */
+	private static int clicksSent, truthAt = -1;
+	/** The tick the view last turned. The movement packet carrying it goes out later that same tick. */
+	private static int aimTick = -1;
+	/** What the bot presses this tick; null stands still. Never crouch: that would stop a box opening. */
+	private static PlayerInput drive;
+	private static boolean controlling, breaking;
+	/** Where the box is: on the ground as a block (server-confirmed), broken into a drop, back in the inventory. */
+	private static boolean boxPlaced, boxBroken, boxSecured, returned;
+	/** The box was full, the inventory too: it's being opened again only to put something in and make room. */
+	private static boolean reopenForRoom;
+	private static int boxOutTick, boxInHandTick, boxBackTick, brokenTick;
+	/** What the box held, as the server had it when it was shut: the box that comes back has to hold exactly this. */
+	private static List<ItemStack> boxContents = List.of();
+	/** The inventory as the server had it just before the break, to tell the returning box from any already there. */
+	private static ItemStack[] beforeBreak;
+	private static int boxSyncId = -1, containerSyncId = -1, putTarget = -1;
+	/** The box's own screen, kept after it shuts: the last the client saw of what's in it. */
+	private static ScreenHandler boxHandler;
+	/** Picking up began with clicks the server may never have seen (it shut the box first): its copy of the inventory was asked for. */
+	private static boolean collectSynced;
+	private static Direction breakFace = Direction.UP;
+	private static int openTries, breakTries, reopenTries, putBackTries, fixes, dropUnseen, roomTries;
+	/** When the box was confirmed open and ready: the HUD says so for a moment. */
+	private static int readyTick = -100;
 	private static double nextAction, pace;
+
+	// ---- The moves while it's open ----
+
+	private static Phase phase, checking;
+	private static final ArrayDeque<Phase> phases = new ArrayDeque<>();
 	/** How many are still to come out of each slot of the box. */
-	private static int[] left;
-	private static boolean closedChest;
-	private static int takeTries, inventorySyncs, syncAsked;
+	private static int[] left = new int[0];
+	private static int[] shouldRemain, storeBase, storeLeft, bundleLeft, bundleBase;
+	private static int nextWant, nextStore, nextBundle, takeTries;
+	private static boolean storeFirst, looseRun;
+	private static ScreenHandler looseHandler;
+	private static final Set<Integer> arrangeSkip = new HashSet<>();
+	private static int arrangePasses;
+
+	// ---- The whole plan ----
+
+	private static final ArrayDeque<Request> queue = new ArrayDeque<>();
+	/** Inventory slots to get right at the very end. */
+	private static Map<Integer, ItemStack> finalPins = new LinkedHashMap<>();
+	private static final Map<String, Integer> gotTotals = new LinkedHashMap<>(), storedTotals = new LinkedHashMap<>();
+	private static int boxesBack, runNumber, runTotal;
+	private static boolean stopRequested, queueFailed, anyTidy;
+	/** Just getting a box you've got open off the ground and into your inventory. */
+	private static boolean grabbing;
+
+	// ---- Remembering what you clicked ----
+
+	/** The block last right-clicked, until a screen opens or it's too long ago for one to be its answer. */
+	private static BlockHitResult lastUsed;
+	private static long lastUsedAt;
+	/** The block the screen that's open came from. Null for a screen no block opened: an entity's, or a server's menu. */
+	private static BlockHitResult openedFrom;
+	/** Where the next click on a block (the box, or the container) goes. */
+	private static BlockHitResult target;
+	/** Set when a step moves on and the next can act in this same tick, rather than a tick later. */
+	private static boolean again;
+	private static long stopAt;
+
+	// ---- On screen ----
+
+	private static BoxHud.Tone tone = BoxHud.Tone.WORKING;
+	private static String detail = "";
+	private static int lastAlarm;
+	/** A box left out when the connection dropped: said again when you're back. */
+	private static String leftOut;
 	private static final StringBuilder timing = new StringBuilder();
+
+	// ---- For the self-test ----
+
 	/** Self-test: leave the container open at the end, so its contents can be read. */
 	static boolean testKeepOpen;
 	/** Self-test: pretend the server lost the clicks for this many passes over the box. */
@@ -133,45 +241,16 @@ public final class BoxGrab {
 	static int lastTakeTries;
 	/** Self-test: pretend somebody just walked up. */
 	static boolean testGuardTrip;
-
-	/** The rest of the plan, and what has really been done so far. */
-	private static final java.util.ArrayDeque<Request> queue = new java.util.ArrayDeque<>();
-	private static final java.util.ArrayDeque<Phase> phases = new java.util.ArrayDeque<>();
-	/** Inventory slots to get right at the very end. */
-	private static Map<Integer, ItemStack> finalPins = new LinkedHashMap<>();
-	private static final Set<Integer> arrangeSkip = new HashSet<>();
-	private static int arrangePasses;
-	private static final Map<String, Integer> gotTotals = new LinkedHashMap<>(), storedTotals = new LinkedHashMap<>();
-	private static int boxesBack, runNumber, runTotal;
-	private static boolean stopRequested, storeFirst, looseRun, queueFailed;
-	private static ScreenHandler looseHandler;
-	private static Phase checking;
-	private static int[] shouldRemain, storeBase, storeLeft;
-	private static int nextStore, nextBundle;
-	/** Just getting a box you've got open off the ground and into your inventory. */
-	private static boolean grabbing;
-	private static int[] bundleLeft, bundleBase;
 	/** The last run's result, for the self-test. */
 	static boolean lastOk;
 	static String lastMessage = "";
 	static int lastTicks, lastBoxOutTicks, lastGroundTicks;
-	static boolean lastBurst;
 	/** Self-test: pretend this many placements were refused. */
 	static int testFailPlaces;
-	/** The block last right-clicked, until a screen opens or it's too long ago for one to be its answer. */
-	private static BlockHitResult lastUsed;
-	private static long lastUsedAt;
-	/** The block the screen that's open came from. Null for a screen no block opened: an entity's, or a server's menu. */
-	private static BlockHitResult openedFrom;
-	/** Where you stood when this began, within reach of the container: where to go back to. */
-	private static Vec3d standAt;
-	private static int reopenTries, reopenClickTick;
 	/** How the container was last clicked to reopen it, for the self-test. */
 	static double lastReopenDistance;
 	static BlockHitResult lastReopenAim;
 	static boolean lastReopenByKey;
-	private static BlockHitResult reopenAim;
-	private static final long USE_ANSWER_MS = 10_000;
 
 	private BoxGrab() {}
 
@@ -192,43 +271,29 @@ public final class BoxGrab {
 		return breaking;
 	}
 
-	/**
-	 * Every screen the server opens. True to throw it away: the answer to a burst's open, by which time the box has
-	 * been closed on the server and broken.
-	 */
-	public static boolean onOpenScreen(int syncId, ScreenHandlerType<?> type) {
-		lastSync = syncId;
+	/** While it runs, gameplay keys don't act: drop would throw the box in your hand away, swap hands would take it out of it. */
+	public static boolean controlsInput() {
+		return controlling && running();
+	}
+
+	/** Nor does the mouse turn you: every click is aimed, and a fussy server checks what you're looking at. */
+	public static boolean locksLook() {
+		return controlsInput();
+	}
+
+	/** What the bot presses this tick, for the input mixin: walking somewhere, or standing still and not crouching. */
+	public static PlayerInput botInput() {
+		if (!controlsInput()) return null;
+		return drive != null ? drive : PlayerInput.DEFAULT;
+	}
+
+	/** Every screen the server opens, once the game has opened it. */
+	public static void onOpenScreen(int syncId, ScreenHandlerType<?> type) {
 		// The bot's own screens don't count: it's reopening the container this all began from.
 		if (!running()) {
 			openedFrom = lastUsed != null && System.currentTimeMillis() - lastUsedAt <= USE_ANSWER_MS ? lastUsed : null;
 			lastUsed = null;
 		}
-		if (!swallowOpen || type != ScreenHandlerType.SHULKER_BOX) return false;
-		swallowOpen = false;
-		// Some server numbers its screens differently, so the clicks went nowhere.
-		if (syncId != predictedSync) burstWorks = false;
-		return true;
-	}
-
-	/** The server sent the whole contents of a screen, which is the answer {@link #resync} asks for. */
-	public static void onInventory(int syncId) {
-		inventorySyncs++;
-	}
-
-	private static boolean ready() {
-		return totalTicks >= nextAction;
-	}
-
-	private static void acted() {
-		nextAction = Math.max(nextAction, totalTicks) + pace;
-	}
-
-	static void testAllowBurst() {
-		burstWorks = true;
-	}
-
-	static boolean testBurstWorks() {
-		return burstWorks;
 	}
 
 	public static void noteUse(BlockHitResult hit) {
@@ -248,6 +313,11 @@ public final class BoxGrab {
 
 	public static boolean isBox(ItemStack stack) {
 		return !stack.isEmpty() && Block.getBlockFromItem(stack.getItem()) instanceof ShulkerBoxBlock;
+	}
+
+	/** How far you can click, as the server will check it, less a little. */
+	private static double reach(PlayerEntity p) {
+		return p.getBlockInteractionRange() - 0.1;
 	}
 
 	// ---- Where the box goes ----
@@ -292,38 +362,14 @@ public final class BoxGrab {
 			if (fluid.isIn(FluidTags.LAVA) || !fluid.isEmpty() || side.isIn(BlockTags.FIRE) || side.isOf(Blocks.CACTUS)) return false;
 		}
 		Vec3d hit = Vec3d.ofCenter(below).add(0, 0.5, 0), eye = p.getEyePos();
-		if (eye.distanceTo(hit) > REACH) return false;
+		if (eye.distanceTo(hit) > reach(p)) return false;
 		BlockHitResult ray = world.raycast(new RaycastContext(eye, hit.add(0, -0.01, 0), RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
 		return ray.getType() == HitResult.Type.MISS || ray.getBlockPos().equals(below);
 	}
 
 	/** Whether the picked items and the box itself all fit in the inventory. */
 	static boolean fits(PlayerInventory inv, List<ItemStack> contents, int[] want, int boxInventoryIndex) {
-		ItemStack[] slots = new ItemStack[PlayerInventory.MAIN_SIZE];
-		for (int i = 0; i < slots.length; i++) slots[i] = i == boxInventoryIndex ? ItemStack.EMPTY : inv.getStack(i).copy();
-		for (int i = 0; i < want.length; i++) {
-			int left = want[i];
-			ItemStack item = contents.get(i);
-			if (left <= 0) continue;
-			int max = item.getMaxCount();
-			for (ItemStack slot : slots) {
-				if (left <= 0) break;
-				if (slot.isEmpty() || !ItemStack.areItemsAndComponentsEqual(slot, item) || slot.getCount() >= max) continue;
-				int moved = Math.min(left, max - slot.getCount());
-				slot.increment(moved);
-				left -= moved;
-			}
-			for (int s = 0; s < slots.length && left > 0; s++) {
-				if (!slots[s].isEmpty()) continue;
-				int moved = Math.min(left, max);
-				slots[s] = item.copyWithCount(moved);
-				left -= moved;
-			}
-			if (left > 0) return false;
-		}
-		// Room left for the box to come back into.
-		for (ItemStack slot : slots) if (slot.isEmpty()) return true;
-		return false;
+		return BoxSim.fits(inv, contents, want, boxInventoryIndex);
 	}
 
 	/** How long breaking the box will take with the best tool carried, in ticks. */
@@ -362,8 +408,6 @@ public final class BoxGrab {
 		return speed;
 	}
 
-	// ---- Running ----
-
 	// ---- Emergency: get this box off the ground ----
 
 	/** The placed box whose screen is open, if you opened it yourself. */
@@ -381,14 +425,14 @@ public final class BoxGrab {
 	static boolean roomToGrab(MinecraftClient client) {
 		ClientPlayerEntity p = client.player;
 		if (p == null) return false;
-		ItemStack[] slots = copyOf(p.getInventory());
+		ItemStack[] slots = BoxSim.copyOf(p.getInventory());
 		ItemStack cursor = p.currentScreenHandler.getCursorStack();
-		if (!cursor.isEmpty()) insert(slots, cursor.copy());
+		if (!cursor.isEmpty()) BoxSim.insert(slots, cursor.copy());
 		for (ItemStack s : slots) if (s.isEmpty()) return true;
 		return false;
 	}
 
-	/** Shuts the box you're looking through, breaks it and picks it up, the quickest way there is. */
+	/** Shuts the box you're looking through, breaks it and picks it up, the quickest way there is that's still checked. */
 	static void grabOpenBox(MinecraftClient client) {
 		BlockPos at = placedBoxOpen(client);
 		if (at == null) return;
@@ -397,45 +441,26 @@ public final class BoxGrab {
 			p.sendMessage(Text.translatable("hoardeye.grab.grab_full_message").formatted(Formatting.RED), true);
 			return;
 		}
-		PlayerInventory inv = p.getInventory();
 		Item item = client.world.getBlockState(at).getBlock().asItem();
-		queue.clear();
-		gotTotals.clear();
-		storedTotals.clear();
-		boxesBack = 0;
-		runNumber = 0;
-		runTotal = 0;
-		stopRequested = false;
-		queueFailed = false;
-		anyTidy = false;
-		notes.clear();
-		request = new Request(-1, false, -1, new ItemStack(item), List.of(), new int[0], null, -1, false, List.of(), false, false, List.of(), Map.of());
-		savedYaw = p.getYaw();
-		savedPitch = p.getPitch();
-		savedSelected = inv.getSelectedSlot();
-		hotbar = savedSelected;
-		boxItem = item;
-		boxName = null;
+		ScreenHandler h = p.currentScreenHandler;
+		resetPlan();
 		grabbing = true;
-		burstRun = looseRun = false;
-		swaps.clear();
-		triedSpots = new ArrayList<>();
-		before = inventoryCounts(inv);
-		left = new int[0];
-		totalTicks = 0;
-		boxOutTick = -1;
-		boxInHandTick = -1;
-		attacked = breaking = walking = false;
+		runTotal = 1;
+		runNumber = 1;
+		List<ItemStack> inside = new ArrayList<>();
+		for (int i = 0; i < 27 && i < h.slots.size(); i++) inside.add(h.slots.get(i).getStack().copy());
+		Request r = new Request(-1, false, -1, new ItemStack(item), inside, new int[inside.size()], null, -1, false, List.of(), false, false, List.of(), Map.of());
+		begin(client, r);
+		boxName = null;
 		// As fast as it goes, whatever the speed is set to: that's what this button is for.
 		pace = 0;
-		nextAction = 0;
 		spot = at;
-		otherBoxes = new HashSet<>();
-		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) if (inv.getStack(i).isOf(item)) otherBoxes.add(i);
-		KeyBinding.unpressAll();
-		p.closeHandledScreen();
-		go(Step.BREAK);
-		breakBox(client, p, client.world);
+		boxPlaced = true;
+		boxOutTick = 0;
+		boxSyncId = h.syncId;
+		boxContents = inside;
+		hotbar = savedSelected;
+		go(Step.CLOSE);
 	}
 
 	// ---- The whole plan ----
@@ -447,31 +472,34 @@ public final class BoxGrab {
 
 	/** And, once the rest is done, these inventory slots end up holding exactly these. */
 	static void startQueue(MinecraftClient client, List<Request> plan, Map<Integer, ItemStack> inventoryPins) {
+		resetPlan();
 		finalPins = new LinkedHashMap<>(inventoryPins);
-		pace = HUMAN_ACTION_TICKS * 100.0 / Math.max(10, ModConfig.INSTANCE.boxPickerSpeed);
-		queue.clear();
 		queue.addAll(plan);
+		runTotal = plan.size();
+		startNext(client);
+	}
+
+	private static void resetPlan() {
+		queue.clear();
+		finalPins = new LinkedHashMap<>();
 		gotTotals.clear();
 		storedTotals.clear();
-		boxesBack = 0;
-		runNumber = 0;
-		runTotal = plan.size();
-		stopRequested = false;
-		queueFailed = false;
-		anyTidy = false;
-		grabbing = false;
 		notes.clear();
-		startNext(client);
+		boxesBack = runNumber = runTotal = 0;
+		stopRequested = queueFailed = anyTidy = grabbing = false;
+		timing.setLength(0);
+		BoxHud.clearFlash();
 	}
 
 	private static void startNext(MinecraftClient client) {
 		Request next = queue.poll();
-		if (next == null) {
-			if (!finalPins.isEmpty() && !queueFailed && !stopRequested) {
+		ClientPlayerEntity p = client.player;
+		if (next == null || p == null) {
+			if (p != null && !finalPins.isEmpty() && !queueFailed && !stopRequested) {
 				arrangeSkip.clear();
 				arrangePasses = 0;
-				nextAction = totalTicks;
 				if (request == null) request = new Request(-1, false, -1, ItemStack.EMPTY, List.of(), new int[0], null, -1, false, List.of(), false, true, List.of(), Map.of());
+				begin(client, request);
 				go(Step.ARRANGE_INV);
 				return;
 			}
@@ -479,22 +507,32 @@ public final class BoxGrab {
 			return;
 		}
 		runNumber++;
-		ClientPlayerEntity p = client.player;
 		ScreenHandler h = p.currentScreenHandler;
 		if (!next.loose() && (next.sourceSlot() >= h.slots.size() || !ItemStack.areEqual(h.slots.get(next.sourceSlot()).getStack(), next.box()))) {
-			notes.add(Text.translatable("hoardeye.grab.skipped", next.box().getName()).getString());
+			notes.add(tr("skipped", next.box().getName()));
 			startNext(client);
 			return;
 		}
 		start(client, next);
 	}
 
-	/** The G key while it runs. Whatever's out comes back; nothing new starts. */
+	/**
+	 * The G key while it runs. Whatever's out comes back; nothing new starts. Pressed again while it's stopping, it hands
+	 * you the controls straight away and says where the box is: for when you need them more than the box.
+	 */
 	public static void requestStop() {
-		if (!running() || stopRequested) return;
+		if (!running()) return;
+		if (stopRequested) {
+			// A key held down repeats: only a second, separate press takes over.
+			if (System.currentTimeMillis() - stopAt < 400) return;
+			MinecraftClient client = MinecraftClient.getInstance();
+			abort(client, boxIsOut() ? tr("took_over", where()) : tr("took_over_safe"));
+			return;
+		}
+		stopAt = System.currentTimeMillis();
 		stopRequested = true;
 		queue.clear();
-		notes.add(Text.translatable("hoardeye.grab.stopped").getString());
+		notes.add(tr("stopped"));
 	}
 
 	private static boolean guardTripped(ClientPlayerEntity p, ClientWorld world) {
@@ -505,332 +543,146 @@ public final class BoxGrab {
 		return false;
 	}
 
-	// ---- Will it all fit? ----
+	// ---- Will it all fit? (worked out on paper by BoxSim) ----
 
 	/** Why the plan can't work out, as a translation key, or null. Runs it on a copy of the inventory. */
 	static String simulate(PlayerInventory inv, List<Request> plan) {
-		ItemStack[] slots = copyOf(inv);
-		for (Request r : plan) {
-			String why = simulateOne(slots, r);
-			if (why != null) return why;
-		}
-		return null;
-	}
-
-	private static ItemStack[] copyOf(PlayerInventory inv) {
-		ItemStack[] slots = new ItemStack[PlayerInventory.MAIN_SIZE];
-		for (int i = 0; i < slots.length; i++) slots[i] = inv.getStack(i).copy();
-		return slots;
-	}
-
-	/** Takes first if that works, otherwise puts things in first, and leaves the result in {@code slots}. */
-	private static String simulateOne(ItemStack[] slots, Request r) {
-		ItemStack[] trial = copyAll(slots);
-		if (runOrder(trial, r, true)) {
-			System.arraycopy(trial, 0, slots, 0, slots.length);
-			return null;
-		}
-		trial = copyAll(slots);
-		if (runOrder(trial, r, false)) {
-			System.arraycopy(trial, 0, slots, 0, slots.length);
-			return null;
-		}
-		return boxOverflows(r) ? "hoardeye.picker.no_room_box" : "hoardeye.picker.no_room";
-	}
-
-	private static boolean boxOverflows(Request r) {
-		ItemStack[] box = r.contents().stream().map(ItemStack::copy).toArray(ItemStack[]::new);
-		for (int i = 0; i < box.length; i++) box[i].decrement(r.want()[i]);
-		for (ItemStack d : r.deposits()) if (insert(box, d.copy()) > 0) return true;
-		return false;
-	}
-
-	private static ItemStack[] copyAll(ItemStack[] from) {
-		ItemStack[] to = new ItemStack[from.length];
-		for (int i = 0; i < to.length; i++) to[i] = from[i].copy();
-		return to;
-	}
-
-	private static boolean runOrder(ItemStack[] slots, Request r, boolean takeFirst) {
-		ItemStack[] box = r.contents().stream().map(ItemStack::copy).toArray(ItemStack[]::new);
-		int held = -1;
-		if (!r.loose()) {
-			if (r.sourceIsInventory()) {
-				held = r.inventoryIndex();
-				slots[held] = ItemStack.EMPTY;
-			} else {
-				// Coming out of the chest, it needs a place in your inventory before anything else can happen.
-				boolean room = false;
-				for (ItemStack s : slots) room |= s.isEmpty();
-				if (!room) return false;
-			}
-		}
-		if (takeFirst) {
-			if (!simTake(slots, box, r) || !simStore(slots, box, r)) return false;
-		} else if (!simStore(slots, box, r) || !simTake(slots, box, r)) {
-			return false;
-		}
-		if (r.loose()) return true;
-		// And when it's picked up again.
-		if (held >= 0) {
-			if (!slots[held].isEmpty()) {
-				boolean room = false;
-				for (ItemStack s : slots) room |= s.isEmpty();
-				if (!room) return false;
-			}
-			if (slots[held].isEmpty()) slots[held] = r.box().copy();
-			return true;
-		}
-		for (ItemStack s : slots) if (s.isEmpty()) return true;
-		return false;
-	}
-
-	private static boolean simTake(ItemStack[] slots, ItemStack[] box, Request r) {
-		for (int i = 0; i < r.want().length; i++) {
-			if (r.want()[i] <= 0) continue;
-			if (insert(slots, box[i].copyWithCount(r.want()[i])) > 0) return false;
-			box[i].decrement(r.want()[i]);
-		}
-		for (BundlePick pick : r.bundlePicks()) if (insert(slots, pick.item().copyWithCount(pick.amount())) > 0) return false;
-		return true;
-	}
-
-	private static boolean simStore(ItemStack[] slots, ItemStack[] box, Request r) {
-		for (ItemStack d : r.deposits()) {
-			if (insert(box, d.copy()) > 0) return false;
-			int left = d.getCount();
-			for (ItemStack s : slots) {
-				if (left <= 0) break;
-				if (s.isEmpty() || !ItemStack.areItemsAndComponentsEqual(s, d)) continue;
-				int moved = Math.min(left, s.getCount());
-				s.decrement(moved);
-				left -= moved;
-			}
-		}
-		return true;
-	}
-
-	/** Puts a stack into slots as the game would. Returns how many didn't fit. */
-	private static int insert(ItemStack[] slots, ItemStack item) {
-		int left = item.getCount(), max = item.getMaxCount();
-		for (ItemStack s : slots) {
-			if (left <= 0) return 0;
-			if (s.isEmpty() || !ItemStack.areItemsAndComponentsEqual(s, item) || s.getCount() >= max) continue;
-			int moved = Math.min(left, max - s.getCount());
-			s.increment(moved);
-			left -= moved;
-		}
-		for (int i = 0; i < slots.length && left > 0; i++) {
-			if (!slots[i].isEmpty()) continue;
-			int moved = Math.min(left, max);
-			slots[i] = item.copyWithCount(moved);
-			left -= moved;
-		}
-		return left;
+		return BoxSim.simulate(inv, plan);
 	}
 
 	/** Your inventory as it would be with the plan done: for showing it before anything happens. */
 	static ItemStack[] inventoryAfter(PlayerInventory inv, List<Request> plan) {
-		ItemStack[] slots = copyOf(inv);
-		for (Request r : plan) simulateOne(slots, r);
-		return slots;
+		return BoxSim.inventoryAfter(inv, plan);
 	}
 
 	/** A box's slots with these taken out and those put in. */
 	static ItemStack[] boxAfter(List<ItemStack> contents, int[] want, List<ItemStack> deposits) {
-		ItemStack[] box = contents.stream().map(ItemStack::copy).toArray(ItemStack[]::new);
-		for (int i = 0; i < box.length; i++) box[i].decrement(want[i]);
-		for (ItemStack d : deposits) insert(box, d.copy());
-		return box;
+		return BoxSim.boxAfter(contents, want, deposits);
 	}
 
 	/** How many empty slots you'd have with the plan done. */
 	static int freeAfter(PlayerInventory inv, List<Request> plan) {
-		ItemStack[] slots = copyOf(inv);
-		for (Request r : plan) simulateOne(slots, r);
-		int n = 0;
-		for (ItemStack s : slots) if (s.isEmpty()) n++;
-		return n;
+		return BoxSim.freeAfter(inv, plan);
 	}
 
-	/** Roughly how long a plan takes, in ticks: measured against real runs, at no lag and at 250ms. */
+	/**
+	 * Roughly how long a plan takes, in ticks. Every step waits for one answer from the server, so it's mostly round
+	 * trips: about seven a box (out, placed, open, checked, broken, reopened, back), plus the moves, the break and the
+	 * server's own pickup delay.
+	 */
 	static double estimateTicks(ClientPlayerEntity p, List<Request> plan) {
-		double pace = HUMAN_ACTION_TICKS * 100.0 / Math.max(10, ModConfig.INSTANCE.boxPickerSpeed);
-		int ping = latencyTicks(MinecraftClient.getInstance(), p);
+		double pace = pace();
+		int rtt = ServerSync.rttTicks();
 		double total = 0;
 		for (Request r : plan) {
 			int actions = 0;
 			for (int w : r.want()) if (w > 0) actions++;
 			actions += r.deposits().size() + r.bundlePicks().size() + (r.tidy() ? 6 : 0);
 			if (r.loose()) {
-				total += pace * actions + ping * 2 + 2;
+				total += pace * actions + rtt + 2;
 				continue;
 			}
-			total += pace * (actions + 7) + breakTicks(p.getInventory()) + 13 + ping * 5;
+			total += pace * actions + breakTicks(p.getInventory()) + 18 + rtt * 7;
 		}
 		return total;
 	}
 
-	static void start(MinecraftClient client, Request r) {
+	/** Ticks between actions at the chosen speed; none with Instant, which still waits for every confirmation. */
+	private static double pace() {
+		return ModConfig.INSTANCE.boxPickerInstant ? 0 : HUMAN_ACTION_TICKS * 100.0 / Math.max(10, ModConfig.INSTANCE.boxPickerSpeed);
+	}
+
+	/** Asks the server for the truth now. Answered once its copy of the open screen is the client's. */
+	static void resync(ClientPlayerEntity p) {
+		ServerSync.barrier(p, true);
+	}
+
+	// ---- Starting one part ----
+
+	/** Takes the controls and resets everything for one part of the plan. */
+	private static void begin(MinecraftClient client, Request r) {
 		ClientPlayerEntity p = client.player;
 		request = r;
 		PlayerInventory inv = p.getInventory();
-		ScreenHandler h = p.currentScreenHandler;
+		if (!controlling) {
+			// Keys already held, or presses already counted, mustn't act on the box later.
+			KeyBinding.unpressAll();
+			if (p.isUsingItem()) client.interactionManager.stopUsingItem(p);
+			controlling = true;
+		}
 		savedYaw = p.getYaw();
 		savedPitch = p.getPitch();
 		savedSelected = inv.getSelectedSlot();
 		standAt = p.getEntityPos();
-		reopenTries = 0;
-		reopenAim = null;
+		target = null;
+		aimTick = -1;
 		boxItem = r.box().getItem();
 		boxName = r.box().get(DataComponentTypes.CUSTOM_NAME);
+		boxContents = r.contents();
 		swaps.clear();
-		triedSpots = new ArrayList<>();
+		triedSpots.clear();
 		before = inventoryCounts(inv);
-		nextWant = 0;
-		spotIndex = 0;
 		totalTicks = 0;
-		boxOutTick = -1;
-		attacked = breaking = walking = opened = burstRun = swallowOpen = resynced = false;
-		boxInHandTick = -1;
-		pace = HUMAN_ACTION_TICKS * 100.0 / Math.max(10, ModConfig.INSTANCE.boxPickerSpeed);
+		boxOutTick = boxInHandTick = boxBackTick = brokenTick = -1;
+		boxPlaced = boxBroken = boxSecured = returned = reopenForRoom = false;
+		breaking = false;
+		drive = null;
+		spot = null;
+		barrier = null;
+		seq = barrierFor = -1;
+		boxSyncId = containerSyncId = putTarget = -1;
+		boxHandler = null;
+		collectSynced = false;
+		openTries = breakTries = reopenTries = putBackTries = fixes = dropUnseen = roomTries = 0;
+		readyTick = -100;
+		takeTries = 0;
+		pace = pace();
 		nextAction = 0;
 		left = r.want().clone();
-		closedChest = false;
-		takeTries = 0;
+		beforeBreak = null;
+		tone = BoxHud.Tone.WORKING;
+		detail = "";
+	}
+
+	static void start(MinecraftClient client, Request r) {
+		begin(client, r);
+		ClientPlayerEntity p = client.player;
 		looseRun = r.loose();
-		ItemStack[] order = copyOf(inv);
-		storeFirst = !runOrder(order, r, true);
+		storeFirst = !BoxSim.runOrder(BoxSim.copyOf(p.getInventory()), r, true);
 		if (looseRun) {
-			looseHandler = h;
+			looseHandler = p.currentScreenHandler;
 			hotbar = savedSelected;
-			otherBoxes = new HashSet<>();
-			closedChest = true;
-			boxBackTick = 0;
-			go(Step.TAKE);
+			go(Step.TRANSFER);
 			beginPhases(client, p);
 			return;
 		}
-		putBackTries = 0;
-		spot = null;
-		KeyBinding.unpressAll();
-
-		if (r.sourceIsInventory() && r.inventoryIndex() < 9) {
-			hotbar = r.inventoryIndex();
-		} else {
-			hotbar = chooseHotbar(inv);
-			if (!r.sourceIsInventory() && !inv.getStack(hotbar).isEmpty()) {
-				// A full hotbar: park that item in an empty slot for now, and it goes back at the end.
-				int free = firstEmptyMain(inv);
-				if (free < 0) {
-					report(client, false, Text.translatable("hoardeye.grab.no_room").getString());
-					return;
-				}
-				click(client, h, slotOf(h, inv, free), hotbar, SlotActionType.SWAP);
-				swaps.add(new int[]{free, hotbar});
-			} else if (r.sourceIsInventory() && !inv.getStack(hotbar).isEmpty()) {
-				swaps.add(new int[]{r.inventoryIndex(), hotbar});
-			}
-			click(client, h, r.sourceSlot(), hotbar, SlotActionType.SWAP);
-		}
-		otherBoxes = new HashSet<>();
-		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) {
-			if (i != hotbar && inv.getStack(i).isOf(boxItem)) otherBoxes.add(i);
-		}
-		boolean canBurst = ModConfig.INSTANCE.boxPickerInstant && burstWorks && testFailPlaces == 0 && !stopRequested
-				&& r.deposits().isEmpty() && !r.tidy() && r.bundlePicks().isEmpty() && r.pins().isEmpty() && !guardTripped(p, client.world)
-				&& !p.isSneaking() && !client.options.sneakKey.isPressed();
-		int previousSync = h.syncId != 0 ? h.syncId : lastSync;
-		if (canBurst) {
-			pace = 0;
-			closedChest = true;
-			p.closeHandledScreen();
-			inv.setSelectedSlot(hotbar);
-			if (burst(client, p, previousSync)) return;
-		}
-		acted();
-		go(Step.SNEAK);
+		go(Step.RETRIEVE);
 	}
 
-	/** Everything up to the break, right now. False if there's nowhere to put the box, which the normal way reports. */
-	private static boolean burst(MinecraftClient client, ClientPlayerEntity p, int previousSync) {
-		PlayerInventory inv = p.getInventory();
-		List<BlockPos> options = spots(p, client.world);
-		if (options.isEmpty() || !inv.getStack(hotbar).isOf(boxItem)) return false;
-		burstRun = true;
-		// Running from here on, so these clicks aren't mistaken for you opening a container.
-		go(Step.PLACE);
-		spot = options.get(0);
-		triedSpots.add(spot);
-		BlockPos below = spot.down();
-		Vec3d floor = Vec3d.ofCenter(below).add(0, 0.5, 0);
-		look(p, floor);
-		client.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(floor, Direction.UP, below, false));
-		p.swingHand(Hand.MAIN_HAND);
-		boxOutTick = totalTicks;
-		Vec3d top = Vec3d.ofCenter(spot).add(0, 0.5, 0);
-		look(p, top);
-		client.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(top, Direction.UP, spot, false));
-		p.swingHand(Hand.MAIN_HAND);
-		// The server is about to open this; act as if it already has. The same click code then works unchanged.
-		predictedSync = previousSync % 100 + 1;
-		swallowOpen = true;
-		SimpleInventory contents = new SimpleInventory(27);
-		for (int i = 0; i < Math.min(contents.size(), request.contents().size()); i++) contents.setStack(i, request.contents().get(i).copy());
-		p.currentScreenHandler = new ShulkerBoxScreenHandler(predictedSync, inv, contents);
-		go(Step.TAKE);
-		take(client, p);
-		return true;
-	}
-
-	/**
-	 * A click on nothing with an out-of-date number makes the server send the whole inventory, correcting any guess.
-	 * Slot -1, the gap between slots: -999 is outside the window, which would throw whatever the server thinks is on the cursor.
-	 */
-	static void resync(ClientPlayerEntity p) {
-		ScreenHandler h = p.currentScreenHandler;
-		p.networkHandler.sendPacket(new ClickSlotC2SPacket(h.syncId, -1, (short) -1, (byte) 0, SlotActionType.PICKUP,
-				new Int2ObjectOpenHashMap<>(), ItemStackHash.EMPTY));
-	}
-
-	private static int chooseHotbar(PlayerInventory inv) {
-		int selected = inv.getSelectedSlot();
-		if (inv.getStack(selected).isEmpty()) return selected;
-		for (int i = 0; i < 9; i++) if (inv.getStack(i).isEmpty()) return i;
-		// Full: any slot will do, since it's put back. Not the one with a weapon or tool if that can be helped.
-		for (int i = 0; i < 9; i++) if (!inv.getStack(i).isDamageable()) return i;
-		return selected;
-	}
-
-	private static int firstEmptyMain(PlayerInventory inv) {
-		for (int i = 9; i < PlayerInventory.MAIN_SIZE; i++) if (inv.getStack(i).isEmpty()) return i;
-		return -1;
-	}
-
-	private static void go(Step next) {
-		noteTime();
-		step = next;
-		ticks = 0;
-		clicked = false;
-	}
-
-	/** How long each step took, for the log: when a run feels slow this says where the time went. */
-	private static void noteTime() {
-		if (step != Step.IDLE) timing.append(step).append(' ').append(ticks).append(", ");
-	}
+	// ---- The loop ----
 
 	public static void onDisconnect() {
+		if (running() && boxIsOut() && spot != null) leftOut = tr("disconnected", spot.toShortString());
 		breaking = false;
+		controlling = false;
+		drive = null;
 		queue.clear();
 		finalPins = new LinkedHashMap<>();
 		stopRequested = false;
-		swallowOpen = false;
-		burstWorks = true;
-		lastSync = 0;
 		lastUsed = openedFrom = null;
 		step = Step.IDLE;
+		ServerSync.reset();
 	}
 
+	/** Back in a world after the connection dropped with a box out: say where it was. */
+	public static void onJoin(MinecraftClient client) {
+		if (leftOut == null || client.player == null) return;
+		client.player.sendMessage(Text.empty().append(Text.literal("[Hoard Eye] ").formatted(Formatting.GOLD)).append(Text.literal(leftOut).formatted(Formatting.RED)), false);
+		BoxHud.cue(BoxHud.Cue.WARN);
+		leftOut = null;
+	}
+
+	/** Runs at the start of each client tick: the packets of this frame are in, and the movement packet hasn't gone yet. */
 	public static void tick(MinecraftClient client) {
 		if (step == Step.IDLE) return;
 		ClientPlayerEntity p = client.player;
@@ -839,188 +691,449 @@ public final class BoxGrab {
 			onDisconnect();
 			return;
 		}
+		// A paused single-player game: the server isn't ticking, so nothing would be answered.
+		if (client.isPaused()) return;
 		if (p.isDead()) {
-			stop(client);
-			report(client, false, Text.translatable("hoardeye.grab.died").getString());
+			abort(client, tr("died"));
 			return;
 		}
 		ticks++;
+		stageTicks++;
 		totalTicks++;
-		switch (step) {
-			case SNEAK -> sneak(client, p);
-			case PLACE -> place(client, p, world);
-			case OPEN -> open(client, p, world);
-			case TAKE -> take(client, p);
-			case CHECK -> check(client, p);
-			case STORE -> store(client, p);
-			case TIDY -> tidy(client, p);
-			case ARRANGE -> arrangeBox(client, p);
-			case ARRANGE_INV -> arrangeInventory(client, p);
-			case BUNDLES -> bundles(client, p);
-			case BREAK -> breakBox(client, p, world);
-			case COLLECT -> collect(client, p, world);
-			case REOPEN -> reopen(client, p, world);
-			case PUT_BACK -> putBack(client, p);
-			case SETTLE -> settle(client, p);
-			default -> {}
+		drive = null;
+		watchBox(client, p, world);
+		// A confirmation that lets the next step go is acted on in the same tick: speed only ever comes from answers.
+		for (int pass = 0; pass < 8 && step != Step.IDLE; pass++) {
+			again = false;
+			switch (step) {
+				case RETRIEVE -> retrieve(client, p);
+				case PLACE -> place(client, p, world);
+				case OPEN -> open(client, p, world);
+				case TRANSFER -> transfer(client, p);
+				case CLOSE -> close(client, p);
+				case BREAK -> breakBox(client, p, world);
+				case COLLECT -> collect(client, p, world);
+				case REOPEN -> reopen(client, p, world);
+				case PUT_BACK -> putBack(client, p);
+				case ARRANGE_INV -> arrangeInventory(client, p);
+				default -> {}
+			}
+			if (!again) break;
 		}
 	}
 
-	private static void sneak(MinecraftClient client, ClientPlayerEntity p) {
-		if (!closedChest) {
-			if (!ready()) return;
-			closedChest = true;
-			p.closeHandledScreen();
-			p.getInventory().setSelectedSlot(hotbar);
-			acted();
-		}
-		// Crouching would stop the box opening.
-		KeyBinding key = client.options.sneakKey;
-		if (key.isPressed()) {
-			key.setPressed(false);
-			// A toggle key flips on "pressed".
-			if (key.isPressed()) key.setPressed(true);
-		}
-		if (!p.isSneaking() || ticks > 10) go(Step.PLACE);
+	/** While the box stands placed: did something happen to it that the bot didn't do? Someone broke it, say. */
+	private static void watchBox(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
+		if (!boxPlaced || boxBroken || boxSecured || spot == null || step == Step.BREAK || step == Step.COLLECT) return;
+		// Our own guess, still waiting on its answer, isn't news.
+		if (seq >= 0 && !ServerSync.acked(seq)) return;
+		if (isOurBoxBlock(world.getBlockState(spot))) return;
+		boxBroken = true;
+		brokenTick = totalTicks;
+		notes.add(tr("broken_by_other", spot.toShortString()));
+		BoxHud.cue(BoxHud.Cue.WARN);
+		tone = BoxHud.Tone.DANGER;
+		HoardEyeClient.LOGGER.warn("Box picker: the box at {} went without us breaking it", spot.toShortString());
+		// The server shuts its screen by itself, and anything on its cursor comes back to the inventory.
+		lastSeenContents();
+		beforeBreak = BoxSim.copyOf(p.getInventory());
+		mark = ServerSync.mark();
+		breaking = false;
+		go(Step.COLLECT);
 	}
+
+	// ---- Step 1: out of the container ----
+
+	private static void retrieve(MinecraftClient client, ClientPlayerEntity p) {
+		ScreenHandler h = p.currentScreenHandler;
+		PlayerInventory inv = p.getInventory();
+		switch (stage) {
+			case PREPARE -> {
+				if (!ready()) return;
+				// Before anything moves, the screen the box is in has to be open and filled in by the server.
+				if (!request.sourceIsInventory() && h != p.playerScreenHandler && h.getRevision() == 0) {
+					waitingFor(client, "waiting");
+					return;
+				}
+				if ((!request.sourceIsInventory() && h == p.playerScreenHandler) || request.sourceSlot() >= h.slots.size()
+						|| !ItemStack.areEqual(h.slots.get(request.sourceSlot()).getStack(), request.box())) {
+					notes.add(tr("skipped", request.box().getName()));
+					endRun(client, p, true);
+					return;
+				}
+				containerSyncId = h.syncId;
+				if (request.sourceIsInventory() && request.inventoryIndex() < 9) {
+					// Already in the hotbar: nothing to move, and nothing of ours is waiting to be confirmed.
+					hotbar = request.inventoryIndex();
+					go(Step.PLACE);
+					return;
+				}
+				hotbar = chooseHotbar(inv);
+				if (!request.sourceIsInventory() && !inv.getStack(hotbar).isEmpty()) {
+					// A full hotbar: park that item in an empty slot for now, and it goes back at the end.
+					int free = firstEmptyMain(inv);
+					if (free < 0) {
+						notes.add(tr("no_room"));
+						endRun(client, p, false);
+						return;
+					}
+					click(client, h, slotOf(h, inv, free), hotbar, SlotActionType.SWAP);
+					swaps.add(new int[]{free, hotbar});
+				} else if (request.sourceIsInventory() && !inv.getStack(hotbar).isEmpty()) {
+					swaps.add(new int[]{request.inventoryIndex(), hotbar});
+				}
+				click(client, h, request.sourceSlot(), hotbar, SlotActionType.SWAP);
+				acted();
+				ask(p, true);
+				detail = tr("detail.checking");
+				stage(Stage.VERIFY);
+			}
+			case VERIFY -> {
+				if (!answered(client)) return;
+				if (h.syncId != containerSyncId || !barrier.screenConfirmed()) {
+					// The server shut the container (out of reach, say) around the clicks, so they may never have counted.
+					// What's on you now is only known once it says: shut ours too and ask about the inventory.
+					if (h != p.playerScreenHandler) p.closeHandledScreen();
+					ask(p, true);
+					stage(Stage.CONFIRM);
+					return;
+				}
+				ItemStack held = inv.getStack(hotbar), was = h.slots.get(request.sourceSlot()).getStack();
+				// The box in that very hotbar slot, nothing left behind in its slot, nothing on the cursor: gate 1.
+				if (ItemStack.areEqual(held, request.box()) && h.getCursorStack().isEmpty() && (request.sourceIsInventory() || was.isEmpty())) {
+					detail = "";
+					go(Step.PLACE);
+					return;
+				}
+				if (ItemStack.areEqual(held, request.box()) && !request.sourceIsInventory() && !was.isEmpty()) {
+					// The hotbar slot wasn't empty on the server, and what was in it went into the chest. Swap back: all as it was.
+					click(client, h, request.sourceSlot(), hotbar, SlotActionType.SWAP);
+					notes.add(tr("desync_swap"));
+					BoxHud.cue(BoxHud.Cue.DESYNC);
+				} else {
+					notes.add(tr("not_taken_out"));
+				}
+				// Nothing is out: undo any parking, and confirm that too.
+				go(Step.PUT_BACK);
+			}
+			case CONFIRM -> {
+				if (!answered(client)) return;
+				if (barrier.screenConfirmed() && ItemStack.areEqual(inv.getStack(hotbar), request.box()) && p.currentScreenHandler.getCursorStack().isEmpty()) {
+					// It did come out before the container shut: on with it, and the container gets reopened at the end.
+					detail = "";
+					go(Step.PLACE);
+					return;
+				}
+				notes.add(tr("not_taken_out"));
+				endRun(client, p, true);
+			}
+			default -> stage(Stage.PREPARE);
+		}
+	}
+
+	// ---- Step 2: set it down ----
 
 	private static void place(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
-		if (!ready()) return;
-		// The last moment to change your mind: nothing has left your hands yet.
-		if (stopRequested || (boxOutTick < 0 && guardTripped(p, world))) {
-			if (!stopRequested) {
-				stopRequested = true;
-				queue.clear();
-				notes.add(Text.translatable("hoardeye.grab.guard_stopped").getString());
-			}
-			go(Step.REOPEN);
-			return;
-		}
 		PlayerInventory inv = p.getInventory();
-		if (!inv.getStack(hotbar).isOf(boxItem)) {
-			// The server said no to moving it (or it was already in the world and came back).
-			if (ticks > 40) {
-				notes.add(Text.translatable("hoardeye.grab.not_taken_out").getString());
-				go(Step.REOPEN);
+		switch (stage) {
+			case PREPARE -> {
+				// The container shuts first, as yours would: nothing is on the cursor, as checked a moment ago.
+				if (p.currentScreenHandler != p.playerScreenHandler || client.currentScreen != null) {
+					if (!ready()) return;
+					p.closeHandledScreen();
+					acted();
+				}
+				inv.setSelectedSlot(hotbar);
+				// The bot holds the controls and doesn't crouch; give the server the tick it takes to hear that.
+				if (p.isSneaking() || stageTicks < 1) return;
+				// The last moment to change your mind: nothing has left your hands yet.
+				if (stopRequested || guardTripped(p, world)) {
+					if (!stopRequested) {
+						stopRequested = true;
+						queue.clear();
+						notes.add(tr("guard_stopped"));
+					}
+					go(Step.REOPEN);
+					return;
+				}
+				if (!ItemStack.areEqual(inv.getStack(hotbar), request.box())) {
+					// Not in hand after all (another mod moved it, say): it goes back unplaced.
+					notes.add(tr("not_taken_out"));
+					go(Step.REOPEN);
+					return;
+				}
+				List<BlockPos> options = spots(p, world);
+				options.removeAll(triedSpots);
+				if (options.isEmpty() || triedSpots.size() >= MAX_SPOTS) {
+					notes.add(tr("no_spot"));
+					go(Step.REOPEN);
+					return;
+				}
+				spot = options.get(0);
+				triedSpots.add(spot);
+				if (testFailPlaces > 0) {
+					testFailPlaces--;
+					return;
+				}
+				if (triedSpots.size() > 1) {
+					detail = tr("detail.try", triedSpots.size(), MAX_SPOTS);
+					tone = BoxHud.Tone.WAITING;
+				}
+				aim(p, floorHit(spot).getPos());
+				stage(Stage.AIM);
 			}
-			return;
+			case AIM -> {
+				if (aimSent()) stageNow(Stage.ACT);
+			}
+			case ACT -> {
+				if (!ready()) return;
+				// Still clear, still in hand, still in reach: the world may have changed in the last tick.
+				if (!canHoldBox(p, world, spot) || !ItemStack.areEqual(inv.getStack(hotbar), request.box())) {
+					stage(Stage.PREPARE);
+					return;
+				}
+				mark = ServerSync.mark();
+				int sent = ServerSync.sequence(world);
+				ActionResult result = client.interactionManager.interactBlock(p, Hand.MAIN_HAND, floorHit(spot));
+				swing(p, result);
+				seq = ServerSync.sequence(world);
+				if (seq == sent) {
+					// Nothing went (outside the world border): another spot.
+					stage(Stage.PREPARE);
+					return;
+				}
+				if (boxOutTick < 0) boxOutTick = totalTicks;
+				acted();
+				// Look now at where the open will click (the client already shows its guess of the box), so the movement
+				// packet carries it and the open can go the moment the placement is confirmed.
+				if (isOurBoxBlock(world.getBlockState(spot))) aim(p, aimAt(p, world, spot, 0, null).getPos());
+				detail = tr("detail.confirming");
+				stage(Stage.CONFIRM);
+			}
+			case CONFIRM -> {
+				if (!ServerSync.acked(seq)) {
+					// A server can ignore the click outright (one not taking clicks yet, say), and then no acknowledgement ever
+					// comes. After a while, ask it to catch up: once that's answered, an acknowledgement would have come with it.
+					if (stageTicks > ServerSync.patienceTicks() && barrierFor != seq) {
+						ask(p, true);
+						barrierFor = seq;
+					}
+					if (barrierFor == seq && barrier.answered()) {
+						truthAt = askedAt;
+						// Its copy of your inventory decides. The box still in your hand: it ignored the placement, so
+						// another spot. Gone from your hand: it was placed, and only the acknowledgement is late, so wait on.
+						if (ItemStack.areEqual(inv.getStack(hotbar), request.box())) {
+							BoxHud.cue(BoxHud.Cue.RETRY);
+							stage(Stage.PREPARE);
+							return;
+						}
+					}
+					waitingFor(client, "waiting");
+					return;
+				}
+				if (isOurBoxBlock(world.getBlockState(spot))) {
+					// Gate 2: the server has the box standing there.
+					boxPlaced = true;
+					detail = "";
+					tone = BoxHud.Tone.WORKING;
+					BoxHud.cue(BoxHud.Cue.BOX_OUT);
+					goNow(Step.OPEN);
+					return;
+				}
+				// Refused here. The client took the box out of your hand when it guessed; ask what's really there.
+				BoxHud.cue(BoxHud.Cue.RETRY);
+				ask(p, true);
+				detail = tr("detail.checking");
+				stage(Stage.VERIFY);
+			}
+			case VERIFY -> {
+				if (!answered(client)) return;
+				if (ItemStack.areEqual(inv.getStack(hotbar), request.box())) {
+					// Still in hand: try the next spot.
+					stage(Stage.PREPARE);
+					return;
+				}
+				int elsewhere = findUnplacedBox(inv);
+				if (elsewhere >= 0) {
+					// In the inventory, just not that slot: it goes back into the container from wherever it is.
+					notes.add(tr("no_spot"));
+					go(Step.REOPEN);
+					return;
+				}
+				// Neither in hand nor standing where it was put. Never guess which box nearby might be it: say so.
+				abort(client, tr("lost_track", where()));
+			}
 		}
-		List<BlockPos> options = spots(p, world);
-		options.removeAll(triedSpots);
-		if (options.isEmpty() || triedSpots.size() >= 4) {
-			notes.add(Text.translatable("hoardeye.grab.no_spot").getString());
-			go(Step.REOPEN);
-			return;
-		}
-		spot = options.get(0);
-		triedSpots.add(spot);
-		if (testFailPlaces > 0) {
-			testFailPlaces--;
-			return;
-		}
-		inv.setSelectedSlot(hotbar);
-		BlockPos below = spot.down();
-		Vec3d hit = Vec3d.ofCenter(below).add(0, 0.5, 0);
-		look(p, hit);
-		client.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, below, false));
-		p.swingHand(Hand.MAIN_HAND);
-		if (boxOutTick < 0) boxOutTick = totalTicks;
-		acted();
-		go(Step.OPEN);
 	}
+
+	/** The top of the block under the spot, where a click sets the box down. */
+	private static BlockHitResult floorHit(BlockPos at) {
+		BlockPos below = at.down();
+		return new BlockHitResult(Vec3d.ofCenter(below).add(0, 0.5, 0), Direction.UP, below, false);
+	}
+
+	private static boolean isOurBoxBlock(BlockState state) {
+		return state.getBlock() instanceof ShulkerBoxBlock && state.getBlock().asItem() == boxItem;
+	}
+
+	// ---- Step 3: open it, retrying until the server does ----
 
 	private static void open(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
 		ScreenHandler h = p.currentScreenHandler;
-		if (h instanceof ShulkerBoxScreenHandler) {
-			// Slots fill in just after the screen opens.
-			if (h.getRevision() != 0) {
+		switch (stage) {
+			case PREPARE -> {
+				// Stopping before it's open: nothing to do in it, so straight on to getting it back.
+				if (stopRequested && !reopenForRoom) {
+					go(Step.CLOSE);
+					return;
+				}
+				if (openTries >= MAX_OPEN_TRIES || ticks > OPEN_TIMEOUT) {
+					notes.add(tr("not_opened"));
+					reopenForRoom = false;
+					go(Step.CLOSE);
+					return;
+				}
+				if (!ready()) return;
+				if (!inReach(p, spot)) {
+					walkBack(client, p, world, spot);
+					return;
+				}
+				target = aimAt(p, world, spot, openTries, null);
+				if (aim(p, target.getPos())) stage(Stage.AIM);
+				else stageNow(Stage.ACT);
+			}
+			case AIM -> {
+				if (aimSent()) stageNow(Stage.ACT);
+			}
+			case ACT -> {
+				// Crouching with something in either hand would use the item instead; the bot doesn't crouch, but check.
+				if (p.isSneaking()) return;
+				mark = ServerSync.mark();
+				ActionResult result = client.interactionManager.interactBlock(p, Hand.MAIN_HAND, target);
+				swing(p, result);
+				seq = ServerSync.sequence(world);
+				openTries++;
+				if (openTries > 1) {
+					BoxHud.cue(BoxHud.Cue.RETRY);
+					tone = BoxHud.Tone.WAITING;
+					detail = tr("detail.open_try", openTries, MAX_OPEN_TRIES);
+				} else {
+					detail = tr("detail.confirming");
+				}
 				acted();
-				beginPhases(client, p);
+				stage(Stage.CONFIRM);
 			}
-			return;
-		}
-		boolean there = world.getBlockState(spot).getBlock() instanceof ShulkerBoxBlock;
-		if (!there) {
-			// The server took the placement back: it's returned to the hand, so try the next spot.
-			if (p.getInventory().getStack(hotbar).isOf(boxItem)) go(Step.PLACE);
-			else if (ticks > OPEN_TIMEOUT) go(Step.COLLECT);
-			return;
-		}
-		if (ticks > OPEN_TIMEOUT) {
-			notes.add(Text.translatable("hoardeye.grab.not_opened").getString());
-			go(Step.BREAK);
-			return;
-		}
-		if ((!clicked && ready()) || (clicked && ticks % OPEN_RETRY == 0)) {
-			clicked = true;
-			Vec3d hit = Vec3d.ofCenter(spot).add(0, 0.5, 0);
-			if (p.getEyePos().distanceTo(hit) > REACH + 1) {
-				stop(client);
-				report(client, false, Text.translatable("hoardeye.grab.left_box", spot.toShortString()).getString());
-				return;
+			case CONFIRM -> {
+				int opened = ServerSync.openedSince(mark);
+				if (opened >= 0 && h.syncId == opened) {
+					if (!(h instanceof ShulkerBoxScreenHandler)) {
+						// Something else came up instead, a server's menu say: shut it (nothing is on its cursor) and try again.
+						p.closeHandledScreen();
+						stage(Stage.PREPARE);
+						return;
+					}
+					// The contents come in the same breath as the screen; until they're here it isn't ready.
+					if (!ServerSync.fullSyncSince(opened, mark) && h.getRevision() == 0) return;
+					boxSyncId = opened;
+					boxHandler = h;
+					List<ItemStack> now = new ArrayList<>();
+					for (int i = 0; i < 27; i++) now.add(h.slots.get(i).getStack().copy());
+					if (!reopenForRoom && !sameStacks(now, request.contents())) {
+						// The plan is checked against what's really there, slot by slot, so a changed box just means less moves.
+						notes.add(tr("contents_changed"));
+						HoardEyeClient.LOGGER.info("Box picker: the box held something other than the plan expected");
+					}
+					boxContents = now;
+					// Gate 3: open on the server, contents in.
+					tone = BoxHud.Tone.WORKING;
+					detail = "";
+					readyTick = totalTicks;
+					BoxHud.cue(BoxHud.Cue.READY);
+					if (reopenForRoom) {
+						goNow(Step.CLOSE);
+						return;
+					}
+					goNow(Step.TRANSFER);
+					beginPhases(client, p);
+					return;
+				}
+				if (ServerSync.acked(seq)) {
+					// The server has dealt with the click and opened nothing: a screen would have come before this.
+					int backoff = Math.min(10, 2 + openTries * 2);
+					nextAction = totalTicks + backoff;
+					stage(Stage.PREPARE);
+					return;
+				}
+				if (stageTicks > ServerSync.patienceTicks()) {
+					// No word at all: try again. Should the first answer still come, the screen it opens is just as good.
+					stage(Stage.PREPARE);
+					return;
+				}
+				waitingFor(client, "waiting");
 			}
-			acted();
-			look(p, hit);
-			client.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, spot, false));
-			p.swingHand(Hand.MAIN_HAND);
+			default -> stage(Stage.PREPARE);
 		}
 	}
 
-	private static void take(MinecraftClient client, ClientPlayerEntity p) {
+	private static boolean sameStacks(List<ItemStack> a, List<ItemStack> b) {
+		for (int i = 0; i < Math.max(a.size(), b.size()); i++) {
+			ItemStack x = i < a.size() ? a.get(i) : ItemStack.EMPTY, y = i < b.size() ? b.get(i) : ItemStack.EMPTY;
+			if (!ItemStack.areEqual(x, y)) return false;
+		}
+		return true;
+	}
+
+	// ---- Step 4: the moves, each batch checked against the server's copy ----
+
+	private static void transfer(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
 		if (!workingOn(h)) {
-			// Closed under us. Whatever came out came out; get the box back.
-			notes.add(Text.translatable("hoardeye.grab.closed_early").getString());
-			if (looseRun) endRun(client, p, true);
-			else go(Step.BREAK);
+			closedUnderUs(client, p);
 			return;
 		}
-		if (!ready()) return;
-		if (stopRequested && !burstRun) {
+		if (stage == Stage.VERIFY) {
+			if (!answered(client)) return;
+			verifyPhase(client, p);
+			return;
+		}
+		if (phase == null) {
 			nextPhase(client, p);
 			return;
 		}
-		int budget = CLICK_BUDGET;
-		boolean lose = testLoseClicks > 0;
-		while (nextWant < left.length && budget > 0) {
-			int i = nextWant++;
-			if (left[i] <= 0) continue;
-			Slot slot = h.slots.get(i);
-			ItemStack here = slot.getStack();
-			ItemStack expected = request.contents().get(i);
-			if (here.isEmpty() || !ItemStack.areItemsAndComponentsEqual(here, expected)) continue;
-			int amount = Math.min(left[i], here.getCount());
-			if (lose) break;
-			budget -= amount == here.getCount() ? quickMove(client, h, slot) : movePart(client, p, h, slot, amount, false);
-			// One stack per action, unless everything is meant to go at once.
-			if (!burstRun) {
-				acted();
-				if (!ready()) return;
-			}
+		switch (phase) {
+			case TAKE -> take(client, p);
+			case STORE -> store(client, p);
+			case TIDY -> tidy(client, p);
+			case ARRANGE -> arrangeBox(client, p);
+			case BUNDLES -> bundles(client, p);
 		}
-		if (lose) {
-			testLoseClicks--;
-			nextWant = left.length;
-		}
-		if (nextWant < left.length) return;
-		if (burstRun) {
-			closeBox(client, p);
-			breakBox(client, p, client.world);
-			return;
-		}
-		askServer(p, Phase.TAKE);
 	}
 
-	/** Don't go on yet: first see what the server says is really in there. */
-	private static void askServer(ClientPlayerEntity p, Phase phase) {
-		checking = phase;
-		syncAsked = inventorySyncs;
-		resync(p);
-		go(Step.CHECK);
+	/** The box's screen (or the container's) shut without us: whatever came out came out; on to getting the box back. */
+	private static void closedUnderUs(MinecraftClient client, ClientPlayerEntity p) {
+		notes.add(tr("closed_early"));
+		if (looseRun) {
+			endRun(client, p, true);
+			return;
+		}
+		lastSeenContents();
+		go(Step.CLOSE);
+	}
+
+	/**
+	 * What the box holds, as the client last saw it in its screen, for knowing the box when it comes back. Best effort:
+	 * should the server have shut it before the last clicks, they never happened there, and the box is then known by its
+	 * kind and name in a slot that's newly filled instead.
+	 */
+	private static void lastSeenContents() {
+		if (boxHandler == null) return;
+		List<ItemStack> now = new ArrayList<>();
+		for (int i = 0; i < 27; i++) now.add(boxHandler.slots.get(i).getStack().copy());
+		boxContents = now;
 	}
 
 	private static boolean workingOn(ScreenHandler h) {
-		return looseRun ? h == looseHandler : h instanceof ShulkerBoxScreenHandler;
+		return looseRun ? h == looseHandler : h instanceof ShulkerBoxScreenHandler && h.syncId == boxSyncId;
 	}
 
 	/** Lines up what this part of the plan does while the box is open, in the order that makes it all fit. */
@@ -1040,18 +1153,26 @@ public final class BoxGrab {
 		}
 		if (request.tidy()) phases.add(Phase.TIDY);
 		if (!request.pins().isEmpty()) phases.add(Phase.ARRANGE);
+		// The tool for the break, if it's in the hotbar already: in hand now, so it's counted by the time the break starts.
+		if (!looseRun) {
+			int tool = bestTool(p.getInventory());
+			if (tool >= 0 && tool < 9) p.getInventory().setSelectedSlot(tool);
+		}
 		nextPhase(client, p);
 	}
 
 	private static void nextPhase(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
-		Phase phase = stopRequested ? null : phases.poll();
+		phase = stopRequested ? null : phases.poll();
+		stageNow(Stage.ACT);
 		if (phase == null || !workingOn(h)) {
+			phase = null;
 			if (looseRun) endRun(client, p, true);
-			else closeBox(client, p);
+			else goNow(Step.CLOSE);
 			return;
 		}
 		int size = request.contents().size();
+		takeTries = 0;
 		switch (phase) {
 			case TAKE -> {
 				// From what's really there now, which may have grown if things went in first.
@@ -1059,8 +1180,6 @@ public final class BoxGrab {
 				for (int i = 0; i < size; i++) shouldRemain[i] = h.slots.get(i).getStack().getCount() - request.want()[i];
 				left = request.want().clone();
 				nextWant = 0;
-				takeTries = 0;
-				go(Step.TAKE);
 			}
 			case STORE -> {
 				storeBase = new int[request.deposits().size()];
@@ -1070,14 +1189,10 @@ public final class BoxGrab {
 					storeLeft[d] = request.deposits().get(d).getCount();
 				}
 				nextStore = 0;
-				takeTries = 0;
-				go(Step.STORE);
 			}
-			case TIDY -> go(Step.TIDY);
 			case ARRANGE -> {
 				arrangeSkip.clear();
 				arrangePasses = 0;
-				go(Step.ARRANGE);
 			}
 			case BUNDLES -> {
 				List<BundlePick> picks = request.bundlePicks();
@@ -1088,10 +1203,50 @@ public final class BoxGrab {
 					bundleBase[n] = countInBundle(h.slots.get(picks.get(n).slot()).getStack(), picks.get(n).item());
 				}
 				nextBundle = 0;
-				takeTries = 0;
-				go(Step.BUNDLES);
 			}
+			default -> {}
 		}
+		detail = "";
+		tone = BoxHud.Tone.WORKING;
+	}
+
+	/** Don't go on yet: first see what the server says is really in there. */
+	private static void askServer(ClientPlayerEntity p, Phase phase) {
+		checking = phase;
+		ask(p, true);
+		detail = tr("detail.checking");
+		stage(Stage.VERIFY);
+	}
+
+	private static void take(MinecraftClient client, ClientPlayerEntity p) {
+		ScreenHandler h = p.currentScreenHandler;
+		if (!ready()) return;
+		if (stopRequested) {
+			nextPhase(client, p);
+			return;
+		}
+		int budget = CLICK_BUDGET;
+		boolean lose = testLoseClicks > 0;
+		while (nextWant < left.length && budget > 0) {
+			int i = nextWant++;
+			if (left[i] <= 0) continue;
+			Slot slot = h.slots.get(i);
+			ItemStack here = slot.getStack();
+			ItemStack expected = request.contents().get(i);
+			if (here.isEmpty() || !ItemStack.areItemsAndComponentsEqual(here, expected)) continue;
+			int amount = Math.min(left[i], here.getCount());
+			if (lose) break;
+			budget -= amount == here.getCount() ? quickMove(client, h, slot) : movePart(client, p, h, slot, amount, false);
+			// One stack per action, at the chosen speed.
+			acted();
+			if (!ready()) return;
+		}
+		if (lose) {
+			testLoseClicks--;
+			nextWant = left.length;
+		}
+		if (nextWant < left.length) return;
+		askServer(p, Phase.TAKE);
 	}
 
 	private static int countInBundle(ItemStack bundle, ItemStack kind) {
@@ -1108,7 +1263,7 @@ public final class BoxGrab {
 	 */
 	private static void bundles(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
-		if (!workingOn(h) || stopRequested) {
+		if (stopRequested) {
 			nextPhase(client, p);
 			return;
 		}
@@ -1178,10 +1333,6 @@ public final class BoxGrab {
 	/** Puts things in, one stack per action. Nothing else in your inventory is touched. */
 	private static void store(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
-		if (!workingOn(h)) {
-			nextPhase(client, p);
-			return;
-		}
 		if (!ready()) return;
 		if (stopRequested) {
 			nextPhase(client, p);
@@ -1206,24 +1357,24 @@ public final class BoxGrab {
 			return;
 		}
 		int amount = Math.min(storeLeft[nextStore], source.getStack().getCount());
-		int before = source.getStack().getCount();
-		if (amount == before) quickMove(client, h, source);
+		int had = source.getStack().getCount();
+		if (amount == had) quickMove(client, h, source);
 		else movePart(client, p, h, source, amount, true);
-		storeLeft[nextStore] -= before - source.getStack().getCount();
+		storeLeft[nextStore] -= had - source.getStack().getCount();
 		// The box is full: no use trying this one any more.
-		if (source.getStack().getCount() == before) storeLeft[nextStore] = 0;
+		if (source.getStack().getCount() == had) storeLeft[nextStore] = 0;
 		acted();
 	}
 
 	/** Merges stacks, then puts everything in order, a couple of moves per action. */
 	private static void tidy(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
-		if (!workingOn(h) || stopRequested) {
+		if (stopRequested) {
 			nextPhase(client, p);
 			return;
 		}
 		if (!ready()) return;
-		int moves = burstRun ? 27 : 2;
+		int moves = pace == 0 ? 27 : 2;
 		while (moves-- > 0) {
 			if (!tidyOneMove(client, h)) {
 				askServer(p, Phase.TIDY);
@@ -1254,7 +1405,7 @@ public final class BoxGrab {
 			places.add(i);
 			if (!s.isEmpty()) items.add(s);
 		}
-		items.sort(Comparator.<ItemStack, String>comparing(s -> net.minecraft.registry.Registries.ITEM.getId(s.getItem()).toString())
+		items.sort(Comparator.<ItemStack, String>comparing(s -> Registries.ITEM.getId(s.getItem()).toString())
 				.thenComparing(s -> -s.getCount()).thenComparing(s -> String.valueOf(s.getComponentChanges().hashCode())));
 		for (int n = 0; n < places.size(); n++) {
 			int place = places.get(n);
@@ -1276,7 +1427,7 @@ public final class BoxGrab {
 	/** Puts things in the slots you put them in, one move per action. */
 	private static void arrangeBox(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
-		if (!workingOn(h) || stopRequested) {
+		if (stopRequested) {
 			nextPhase(client, p);
 			return;
 		}
@@ -1287,31 +1438,819 @@ public final class BoxGrab {
 			acted();
 			return;
 		}
-		if (!arrangeSkip.isEmpty()) notes.add(Text.translatable("hoardeye.grab.not_arranged").getString());
+		if (!arrangeSkip.isEmpty()) notes.add(tr("not_arranged"));
 		askServer(p, Phase.ARRANGE);
+	}
+
+	/**
+	 * Only once the server's copy is in does it go on, and only then can the box be broken. What it checks: the screen
+	 * is still open on the server, the cursor is empty, and each slot holds what the moves should have left there.
+	 */
+	private static void verifyPhase(MinecraftClient client, ClientPlayerEntity p) {
+		ScreenHandler h = p.currentScreenHandler;
+		if (!barrier.screenConfirmed()) {
+			// Answered, but the full copy of the screen never came: it isn't open on the server any more.
+			closedUnderUs(client, p);
+			return;
+		}
+		if (!h.getCursorStack().isEmpty()) {
+			if (fixes++ < MAX_FIXES) {
+				fixDesync(client, p, h);
+				return;
+			}
+		}
+		detail = "";
+		boolean more = false;
+		if (checking == Phase.BUNDLES) {
+			List<BundlePick> picks = request.bundlePicks();
+			for (int n = 0; n < picks.size(); n++) {
+				int stillIn = countInBundle(h.slots.get(picks.get(n).slot()).getStack(), picks.get(n).item());
+				bundleLeft[n] = Math.max(0, picks.get(n).amount() - (bundleBase[n] - stillIn));
+				more |= bundleLeft[n] > 0 && stillIn > 0;
+			}
+			if (more && ++takeTries < MAX_TAKE_TRIES) {
+				retrying();
+				nextBundle = 0;
+				stage(Stage.ACT);
+				return;
+			}
+		} else if (checking == Phase.TAKE) {
+			for (int i = 0; i < left.length; i++) {
+				int want = request.want()[i];
+				if (want <= 0) {
+					left[i] = 0;
+					continue;
+				}
+				ItemStack here = h.slots.get(i).getStack(), was = request.contents().get(i);
+				left[i] = ItemStack.areItemsAndComponentsEqual(here, was) ? Math.max(0, here.getCount() - Math.max(0, shouldRemain[i])) : 0;
+				more |= left[i] > 0;
+			}
+			if (more && ++takeTries < MAX_TAKE_TRIES) {
+				retrying();
+				nextWant = 0;
+				stage(Stage.ACT);
+				return;
+			}
+		} else if (checking == Phase.STORE) {
+			boolean inventoryHasMore = false;
+			for (int d = 0; d < storeLeft.length; d++) {
+				ItemStack kind = request.deposits().get(d);
+				int in = countIn(h, kind) - storeBase[d];
+				storeLeft[d] = Math.max(0, kind.getCount() - in);
+				inventoryHasMore |= storeLeft[d] > 0;
+			}
+			if (inventoryHasMore && ++takeTries < MAX_TAKE_TRIES) {
+				retrying();
+				nextStore = 0;
+				stage(Stage.ACT);
+				return;
+			}
+			for (int d = 0; d < storeLeft.length; d++) {
+				ItemStack kind = request.deposits().get(d);
+				int in = kind.getCount() - storeLeft[d];
+				if (in > 0) storedTotals.merge(kind.getName().getString(), in, Integer::sum);
+				if (storeLeft[d] > 0) notes.add(tr("not_stored", storeLeft[d], kind.getName()));
+			}
+		}
+		nextPhase(client, p);
+	}
+
+	/** The server's copy didn't match: say so, and go again from the server's copy. */
+	private static void retrying() {
+		BoxHud.cue(BoxHud.Cue.DESYNC);
+		tone = BoxHud.Tone.WAITING;
+		detail = tr("detail.fixing");
+		HoardEyeClient.LOGGER.info("Box picker: the server's copy fell short of the plan, going again ({})", takeTries + 1);
+	}
+
+	/** Something is on the cursor that shouldn't be: put it down first, then ask again. */
+	private static void fixDesync(MinecraftClient client, ClientPlayerEntity p, ScreenHandler h) {
+		retrying();
+		stashCursor(client, h, p.getInventory());
+		ask(p, true);
+		stage(Stage.VERIFY);
+	}
+
+	/** Puts down whatever is on the cursor, in your inventory if it fits, otherwise in the box. Never leaves it there. */
+	private static void stashCursor(MinecraftClient client, ScreenHandler h, PlayerInventory inv) {
+		for (int guard = 0; guard < 6 && !h.getCursorStack().isEmpty(); guard++) {
+			ItemStack held = h.getCursorStack();
+			Slot room = roomFor(h, inv, held, 1, false);
+			if (room == null) room = roomFor(h, inv, held, 1, true);
+			if (room == null) break;
+			click(client, h, room.id, 0, SlotActionType.PICKUP);
+		}
+	}
+
+	// ---- Step 5: shut it and break it ----
+
+	/**
+	 * The last checks before the box leaves the ground: nothing on the cursor (a screen shut on a full cursor drops what
+	 * doesn't fit), a free slot for the box to come back to, and the tool in hand. Anything changed is checked once more.
+	 */
+	private static void close(MinecraftClient client, ClientPlayerEntity p) {
+		ScreenHandler h = p.currentScreenHandler;
+		PlayerInventory inv = p.getInventory();
+		boolean boxOpen = h instanceof ShulkerBoxScreenHandler && h.syncId == boxSyncId;
+		switch (stage) {
+			case PREPARE -> {
+				if (!ready()) return;
+				boolean changed = false;
+				if (boxOpen) {
+					if (!h.getCursorStack().isEmpty()) {
+						stashCursor(client, h, inv);
+						changed = true;
+					}
+					if (!hasEmptySlot(inv) && !grabbing) {
+						if (!makeRoom(client, h, inv)) {
+							stuckOpen(client);
+							return;
+						}
+						changed = true;
+					}
+					int tool = bestTool(inv);
+					if (tool >= 9) {
+						int to = toolSlot(inv);
+						click(client, h, slotOf(h, inv, tool), to, SlotActionType.SWAP);
+						swaps.add(new int[]{tool, to});
+						inv.setSelectedSlot(to);
+						changed = true;
+					} else if (tool >= 0) {
+						inv.setSelectedSlot(tool);
+					}
+				}
+				reopenForRoom = false;
+				// Unchanged since the server's last copy: that copy is the check. Otherwise ask for a new one.
+				if (changed || truthAt != clicksSent || grabbing) {
+					ask(p, true);
+					detail = tr("detail.checking");
+					stage(Stage.VERIFY);
+					return;
+				}
+				stageNow(Stage.ACT);
+			}
+			case VERIFY -> {
+				if (!answered(client)) return;
+				if (boxOpen && !barrier.screenConfirmed()) {
+					// The server shut it meanwhile; what was on its cursor came back to the inventory. Check again from there.
+					stage(Stage.PREPARE);
+					return;
+				}
+				boolean cursorFull = !h.getCursorStack().isEmpty();
+				if (cursorFull || !hasEmptySlot(inv)) {
+					if (fixes++ < MAX_FIXES && (boxOpen || !cursorFull)) {
+						stage(Stage.PREPARE);
+						return;
+					}
+					if (cursorFull) abort(client, tr("cursor_stuck", where()));
+					else if (grabbing || !boxOpen) abort(client, tr("full_no_break", where()));
+					else stuckOpen(client);
+					return;
+				}
+				stageNow(Stage.ACT);
+			}
+			case ACT -> {
+				// Gate 5a: what the box holds and what you hold, both as the server has them.
+				if (boxOpen) {
+					List<ItemStack> now = new ArrayList<>();
+					for (int i = 0; i < 27; i++) now.add(h.slots.get(i).getStack().copy());
+					boxContents = now;
+				}
+				beforeBreak = BoxSim.copyOf(inv);
+				lastTakeTries = takeTries + 1;
+				// The server can't refuse a close, and it handles it before anything sent after it.
+				if (h != p.playerScreenHandler || client.currentScreen != null) p.closeHandledScreen();
+				detail = "";
+				tone = BoxHud.Tone.WORKING;
+				goNow(Step.BREAK);
+			}
+			default -> stage(Stage.PREPARE);
+		}
+	}
+
+	/** The box is full and so is the inventory: breaking it would leave it lying there. It stays open and placed for you. */
+	private static void stuckOpen(MinecraftClient client) {
+		abort(client, tr("no_room_anywhere", spot.toShortString()));
+	}
+
+	/** One stack from the inventory into the box, so the box has a slot to come back to. Something that came from it, if possible. */
+	private static boolean makeRoom(MinecraftClient client, ScreenHandler h, PlayerInventory inv) {
+		boolean boxHasRoom = false;
+		for (int i = 0; i < 27; i++) boxHasRoom |= h.slots.get(i).getStack().isEmpty();
+		if (!boxHasRoom) return false;
+		int tool = bestTool(inv);
+		Slot pick = null;
+		boolean pickCameOut = false;
+		for (Slot s : h.slots) {
+			if (s.inventory != inv || s.getIndex() >= PlayerInventory.MAIN_SIZE || s.getIndex() == tool) continue;
+			ItemStack st = s.getStack();
+			if (st.isEmpty() || isBox(st)) continue;
+			boolean cameOut = request.contents().stream().anyMatch(c -> ItemStack.areItemsAndComponentsEqual(c, st));
+			if (pick == null || cameOut && !pickCameOut) {
+				pick = s;
+				pickCameOut = cameOut;
+			}
+		}
+		if (pick == null) return false;
+		notes.add(tr("made_room", pick.getStack().getCount() + " " + pick.getStack().getName().getString()));
+		quickMove(client, h, pick);
+		return true;
+	}
+
+	/** Where a tool from the main inventory goes for the break: the box's own hotbar slot, empty now it's placed. */
+	private static int toolSlot(PlayerInventory inv) {
+		if (inv.getStack(hotbar).isEmpty()) return hotbar;
+		for (int i = 0; i < 9; i++) if (inv.getStack(i).isEmpty()) return i;
+		return hotbar;
+	}
+
+	private static void breakBox(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
+		ClientPlayerInteractionManager im = client.interactionManager;
+		BlockState state = world.getBlockState(spot);
+		switch (stage) {
+			case PREPARE -> {
+				if (!isOurBoxBlock(state)) {
+					// Gone already, and not by a guess of ours still waiting: on to the drop.
+					if (seq < 0 || ServerSync.acked(seq)) broken(p);
+					return;
+				}
+				if (breakTries >= MAX_BREAK_TRIES || ticks > BREAK_TIMEOUT) {
+					abort(client, tr("not_broken", spot.toShortString()));
+					return;
+				}
+				// No free slot to come back to (you picked something up, say): it stays standing.
+				if (!hasEmptySlot(p.getInventory())) {
+					if (grabbing || ++roomTries > 2) {
+						abort(client, tr("full_no_break", spot.toShortString()));
+						return;
+					}
+					// Open it again and put something in it to make room, then try again.
+					reopenForRoom = true;
+					openTries = 0;
+					go(Step.OPEN);
+					return;
+				}
+				if (!ready()) return;
+				if (!inReach(p, spot)) {
+					walkBack(client, p, world, spot);
+					return;
+				}
+				BlockHitResult face = aimAt(p, world, spot, breakTries, null);
+				breakFace = face.getSide();
+				if (aim(p, face.getPos())) stage(Stage.AIM);
+				else stageNow(Stage.ACT);
+			}
+			case AIM -> {
+				if (aimSent()) stageNow(Stage.ACT);
+			}
+			case ACT -> {
+				// Left over from the last box's break, and it would only run down while this one sat waiting.
+				((InteractionManagerAccessor) im).hoardeye$setBreakCooldown(0);
+				breaking = true;
+				mark = ServerSync.mark();
+				im.attackBlock(spot, breakFace);
+				p.swingHand(Hand.MAIN_HAND);
+				seq = ServerSync.sequence(world);
+				breakTries++;
+				if (breakTries > 1) {
+					BoxHud.cue(BoxHud.Cue.RETRY);
+					tone = BoxHud.Tone.WAITING;
+					detail = tr("detail.try", breakTries, MAX_BREAK_TRIES);
+				}
+				if (!im.isBreakingBlock()) {
+					// It broke at once.
+					breaking = false;
+					stage(Stage.CONFIRM);
+					return;
+				}
+				// The first tick's progress goes in the same tick, as the game does when you start to dig.
+				im.updateBlockBreakingProgress(spot, breakFace);
+				if (!im.isBreakingBlock()) {
+					seq = ServerSync.sequence(world);
+					breaking = false;
+					stage(Stage.CONFIRM);
+					return;
+				}
+				stage(Stage.VERIFY);
+			}
+			case VERIFY -> {
+				// Digging. Pushed out of reach, or the inventory filled up (it couldn't come back): stop, and see to that first.
+				if (!inReach(p, spot) || !hasEmptySlot(p.getInventory())) {
+					cancelBreak(client);
+					stage(Stage.PREPARE);
+					again = true;
+					return;
+				}
+				if (stageTicks > breakTicks(p.getInventory()) * 2 + 40) {
+					cancelBreak(client);
+					stage(Stage.PREPARE);
+					return;
+				}
+				im.updateBlockBreakingProgress(spot, breakFace);
+				p.swingHand(Hand.MAIN_HAND);
+				if (!im.isBreakingBlock()) {
+					// Finished on our side (the stop has gone with this sequence), or given up: the server says which.
+					seq = ServerSync.sequence(world);
+					breaking = false;
+					detail = tr("detail.confirming");
+					stage(Stage.CONFIRM);
+				}
+			}
+			case CONFIRM -> {
+				if (!ServerSync.acked(seq)) {
+					waitingFor(client, "waiting");
+					return;
+				}
+				if (!isOurBoxBlock(world.getBlockState(spot))) {
+					// Gate 5b: the server says the block is gone.
+					broken(p);
+					return;
+				}
+				// It put the block back. Either refused, or it's finishing the break itself a moment later: give that time.
+				if (stageTicks < ServerSync.rttTicks() + 6) return;
+				stage(Stage.PREPARE);
+			}
+			default -> stage(Stage.PREPARE);
+		}
+	}
+
+	private static void broken(ClientPlayerEntity p) {
+		breaking = false;
+		boxBroken = true;
+		brokenTick = totalTicks;
+		if (beforeBreak == null) beforeBreak = BoxSim.copyOf(p.getInventory());
+		mark = ServerSync.mark();
+		detail = "";
+		goNow(Step.COLLECT);
+	}
+
+	private static void cancelBreak(MinecraftClient client) {
+		if (breaking && client.interactionManager != null) {
+			breaking = false;
+			client.interactionManager.cancelBlockBreaking();
+		}
+		breaking = false;
+	}
+
+	private static boolean hasEmptySlot(PlayerInventory inv) {
+		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) if (inv.getStack(i).isEmpty()) return true;
+		return false;
+	}
+
+	// ---- Step 6: until it's back in the inventory ----
+
+	private static void collect(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
+		PlayerInventory inv = p.getInventory();
+		if (!collectSynced && p.currentScreenHandler == p.playerScreenHandler) {
+			collectSynced = true;
+			// Clicks the server never saw (it shut the box before they came) were still guessed on this side: get its copy of
+			// the inventory, so "is there room for the box" is answered from what's really there.
+			if (truthAt != clicksSent) ask(p, true);
+		}
+		if (findReturnedBox(inv) >= 0) {
+			// Gate 6: the server put it in a slot. The client never guesses a pickup, so this came from the server.
+			boxSecured = true;
+			boxInHandTick = totalTicks;
+			tone = BoxHud.Tone.READY;
+			detail = tr("detail.secured");
+			BoxHud.cue(BoxHud.Cue.SECURED);
+			mark = ServerSync.mark();
+			goNow(!grabbing && request.container() != null ? Step.REOPEN : Step.PUT_BACK);
+			return;
+		}
+		// Somebody else picked it up: say who, at once.
+		ServerSync.Pickup taken = ServerSync.pickupSince(mark, BoxGrab::isReturningBox);
+		if (taken != null && taken.collectorId() != p.getId()) {
+			Entity who = world.getEntityById(taken.collectorId());
+			abort(client, tr("taken_by", who == null ? "Someone" : who.getName().getString(), spot.toShortString()));
+			return;
+		}
+		// The block came back: it didn't really break.
+		if (isOurBoxBlock(world.getBlockState(spot)) && ServerSync.acked(seq)) {
+			boxBroken = false;
+			go(Step.BREAK);
+			return;
+		}
+		ItemEntity drop = findDrop(world, p);
+		if (ticks > COLLECT_TIMEOUT) {
+			abort(client, tr(drop == null ? "box_gone" : "left_drop", spot.toShortString()));
+			return;
+		}
+		if (drop == null) {
+			// It may be in reach and picked up any moment; out of sight for long, it's gone.
+			if (++dropUnseen > DROP_UNSEEN) abort(client, tr("box_gone", spot.toShortString()));
+			return;
+		}
+		dropUnseen = 0;
+		if (!hasEmptySlot(inv)) {
+			// It can't come back to a full inventory. Loud, and keep waiting: you can free a slot yourself.
+			tone = BoxHud.Tone.DANGER;
+			detail = tr("detail.full", BlockPos.ofFloored(drop.getEntityPos()).toShortString());
+			if (totalTicks - lastAlarm > 40) {
+				lastAlarm = totalTicks;
+				BoxHud.cue(BoxHud.Cue.WARN);
+			}
+		}
+		if (p.getBoundingBox().expand(0.9, 0.4, 0.9).intersects(drop.getBoundingBox())) return;
+		if (p.getEntityPos().distanceTo(drop.getEntityPos()) > WALK_LIMIT + 2) {
+			abort(client, tr("left_drop", spot.toShortString()));
+			return;
+		}
+		if (!walkToward(p, world, drop.getEntityPos())) {
+			if (stageTicks % 40 == 0) HoardEyeClient.LOGGER.info("Box picker: can't walk safely to the drop at {}", drop.getBlockPos().toShortString());
+		} else if (hasEmptySlot(inv)) {
+			detail = tr("detail.to_drop");
+		}
+	}
+
+	/** The dropped box: ours by its contents if any match, otherwise the nearest of its kind. */
+	private static ItemEntity findDrop(ClientWorld world, ClientPlayerEntity p) {
+		List<ItemEntity> found = world.getEntitiesByClass(ItemEntity.class, new Box(spot).expand(8), e -> e.getStack().isOf(boxItem));
+		ItemEntity best = null;
+		for (ItemEntity e : found) {
+			boolean exact = isReturningBox(e.getStack());
+			if (best == null || exact && !isReturningBox(best.getStack()) || exact == isReturningBox(best.getStack()) && e.squaredDistanceTo(p) < best.squaredDistanceTo(p)) best = e;
+		}
+		return best;
+	}
+
+	/** This is the box: same kind, same name, and exactly the contents it was shut with. */
+	private static boolean isReturningBox(ItemStack stack) {
+		if (!stack.isOf(boxItem) || !Objects.equals(stack.get(DataComponentTypes.CUSTOM_NAME), boxName) && !grabbing) return false;
+		DefaultedList<ItemStack> inside = DefaultedList.ofSize(27, ItemStack.EMPTY);
+		ContainerComponent c = stack.get(DataComponentTypes.CONTAINER);
+		if (c != null) c.copyTo(inside);
+		return sameStacks(inside, boxContents);
+	}
+
+	/**
+	 * The inventory slot the box came back to, or -1. First a box with exactly its contents; failing that, one of its
+	 * kind and name in a slot that didn't hold it before the break: a box only arrives there when the server sends it.
+	 */
+	private static int findReturnedBox(PlayerInventory inv) {
+		int weak = -1;
+		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) {
+			ItemStack s = inv.getStack(i);
+			if (!s.isOf(boxItem)) continue;
+			boolean wasThere = beforeBreak != null && ItemStack.areEqual(beforeBreak[i], s);
+			if (isReturningBox(s) && !wasThere) return i;
+			if (!wasThere && (grabbing || Objects.equals(s.get(DataComponentTypes.CUSTOM_NAME), boxName))) weak = i;
+		}
+		// Only when the drop isn't to be seen any more, so it can't be a different box of the same kind picked up meanwhile.
+		return weak >= 0 && totalTicks - brokenTick > 10 && findDrop(MinecraftClient.getInstance().world, MinecraftClient.getInstance().player) == null ? weak : -1;
+	}
+
+	// ---- Walking, only ever a few steps, and never off an edge or into something that hurts ----
+
+	private static boolean walkToward(ClientPlayerEntity p, ClientWorld world, Vec3d target) {
+		Vec3d d = target.subtract(p.getEntityPos());
+		if (Math.hypot(d.x, d.z) < 0.25) return false;
+		float yaw = (float) (MathHelper.atan2(d.z, d.x) * 180 / Math.PI) - 90;
+		p.setYaw(p.getYaw() + MathHelper.wrapDegrees(yaw - p.getYaw()));
+		aimTick = totalTicks;
+		if (!safeAhead(p, world, d)) return false;
+		drive = new PlayerInput(true, false, false, false, p.horizontalCollision && p.isOnGround(), false, false);
+		return true;
+	}
+
+	/** Pushed out of reach of the box: walk back to it, a little way only. */
+	private static void walkBack(MinecraftClient client, ClientPlayerEntity p, ClientWorld world, BlockPos to) {
+		Vec3d center = Vec3d.ofCenter(to);
+		if (p.getEyePos().distanceTo(center) > WALK_LIMIT + reach(p) || !walkToward(p, world, Vec3d.ofBottomCenter(to))) {
+			abort(client, tr("left_box", to.toShortString()));
+			return;
+		}
+		detail = tr("detail.walking");
+		tone = BoxHud.Tone.WAITING;
+	}
+
+	private static boolean safeAhead(ClientPlayerEntity p, ClientWorld world, Vec3d dir) {
+		Vec3d flat = new Vec3d(dir.x, 0, dir.z).normalize();
+		BlockPos ahead = BlockPos.ofFloored(p.getEntityPos().add(flat.multiply(0.8)));
+		if (hurts(world.getBlockState(ahead)) || hurts(world.getBlockState(ahead.up()))) return false;
+		if (!world.getBlockState(ahead).getCollisionShape(world, ahead).isEmpty()) return true;
+		// Something to land on within a short drop.
+		for (int down = 1; down <= 3; down++) {
+			BlockPos below = ahead.down(down);
+			BlockState s = world.getBlockState(below);
+			if (hurts(s)) return false;
+			if (!s.getCollisionShape(world, below).isEmpty()) return true;
+		}
+		return false;
+	}
+
+	private static boolean hurts(BlockState s) {
+		return s.getFluidState().isIn(FluidTags.LAVA) || s.isIn(BlockTags.FIRE) || s.isOf(Blocks.CACTUS) || s.isOf(Blocks.MAGMA_BLOCK)
+				|| s.isOf(Blocks.SWEET_BERRY_BUSH) || s.isOf(Blocks.POWDER_SNOW) || s.isOf(Blocks.WITHER_ROSE) || s.isOf(Blocks.POINTED_DRIPSTONE);
+	}
+
+	private static boolean inReach(ClientPlayerEntity p, BlockPos pos) {
+		return p.canInteractWithBlockAt(pos, -0.1);
+	}
+
+	// ---- Step 7: back into the container it came from ----
+
+	private static void reopen(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
+		BlockPos container = request.container();
+		if (container == null) {
+			go(Step.PUT_BACK);
+			return;
+		}
+		ScreenHandler h = p.currentScreenHandler;
+		switch (stage) {
+			case PREPARE -> {
+				if (ticks > REOPEN_TIMEOUT || reopenTries >= MAX_REOPEN_TRIES) {
+					notes.add(tr("not_reopened"));
+					request = withoutContainer(request);
+					go(Step.PUT_BACK);
+					return;
+				}
+				// Already open again (the answer to an earlier click that came late): as good as a new one.
+				if (h != p.playerScreenHandler && !(h instanceof ShulkerBoxScreenHandler) && h.syncId != containerSyncId && h.getRevision() != 0) {
+					if (matchesContainer(h, p)) {
+						containerSyncId = h.syncId;
+						go(Step.PUT_BACK);
+						return;
+					}
+				}
+				double distance = p.getEyePos().distanceTo(Vec3d.ofCenter(container));
+				Vec3d back = standAt.subtract(p.getEntityPos());
+				boolean canStepBack = Math.hypot(back.x, back.z) > 0.4;
+				if (distance > reach(p) + 1 && !canStepBack) {
+					notes.add(tr("not_reopened"));
+					request = withoutContainer(request);
+					go(Step.PUT_BACK);
+					return;
+				}
+				// Getting the box may have taken you out of reach of a chest you were already at the edge of.
+				if (distance > reach(p) && canStepBack) {
+					if (!walkToward(p, world, standAt)) {
+						notes.add(tr("not_reopened"));
+						request = withoutContainer(request);
+						go(Step.PUT_BACK);
+					}
+					detail = tr("detail.walking");
+					return;
+				}
+				if (!ready() || p.isSneaking()) return;
+				// You opened it with this in your hand, not with the box you've just picked up: a fussy server refuses that.
+				p.getInventory().setSelectedSlot(handForClicking(p.getInventory()));
+				target = aimAt(p, world, container, reopenTries, openedFrom);
+				// A click is two ticks, as it is by hand: turn, so the server has seen where you're looking, then press.
+				if (aim(p, target.getPos())) stage(Stage.AIM);
+				else stageNow(Stage.ACT);
+			}
+			case AIM -> {
+				if (aimSent()) stageNow(Stage.ACT);
+			}
+			case ACT -> {
+				mark = ServerSync.mark();
+				int sent = ServerSync.sequence(world);
+				clickContainer(client, p, container);
+				seq = ServerSync.sequence(world);
+				acted();
+				if (seq == sent) {
+					// Nothing went out: the key did nothing this tick (still breaking, say). Again.
+					stage(Stage.PREPARE);
+					return;
+				}
+				if (reopenTries > 1) {
+					tone = BoxHud.Tone.WAITING;
+					detail = tr("detail.try", reopenTries, MAX_REOPEN_TRIES);
+					BoxHud.cue(BoxHud.Cue.RETRY);
+				}
+				stage(Stage.CONFIRM);
+			}
+			case CONFIRM -> {
+				int opened = ServerSync.openedSince(mark);
+				if (opened >= 0 && h.syncId == opened && !(h instanceof ShulkerBoxScreenHandler)) {
+					// Its contents come with it: until they're in it isn't the container yet, just a screen.
+					if (!ServerSync.fullSyncSince(opened, mark) && h.getRevision() == 0) return;
+					if (!matchesContainer(h, p)) {
+						// Something else answered the click: a server's menu. The box doesn't go in there.
+						notes.add(tr("wrong_screen"));
+						request = withoutContainer(request);
+						go(Step.PUT_BACK);
+						return;
+					}
+					containerSyncId = opened;
+					tone = BoxHud.Tone.WORKING;
+					detail = "";
+					goNow(Step.PUT_BACK);
+					return;
+				}
+				if (ServerSync.acked(seq)) {
+					// Dealt with, and nothing opened. Somewhere else on it, after a moment.
+					if (stageTicks < 2) return;
+					nextAction = totalTicks + Math.min(8, 1 + reopenTries);
+					stage(Stage.PREPARE);
+					return;
+				}
+				if (stageTicks > ServerSync.patienceTicks()) {
+					stage(Stage.PREPARE);
+					return;
+				}
+				waitingFor(client, "waiting");
+			}
+			default -> stage(Stage.PREPARE);
+		}
+	}
+
+	/** The screen that opened is the container the box came from: as many slots, and a screen at all. */
+	private static boolean matchesContainer(ScreenHandler h, ClientPlayerEntity p) {
+		if (h == p.playerScreenHandler || h instanceof ShulkerBoxScreenHandler) return false;
+		return request.containerSlots() < 0 || containerSlotCount(h, p.getInventory()) == request.containerSlots();
+	}
+
+	private static Request withoutContainer(Request r) {
+		return new Request(r.sourceSlot(), r.sourceIsInventory(), r.inventoryIndex(), r.box(), r.contents(), r.want(), null,
+				r.containerSlots(), false, r.deposits(), r.tidy(), r.loose(), r.bundlePicks(), r.pins());
+	}
+
+	private static void clickContainer(MinecraftClient client, ClientPlayerEntity p, BlockPos container) {
+		BlockHitResult aim = target;
+		reopenTries++;
+		lastReopenAim = aim;
+		lastReopenDistance = p.getEyePos().distanceTo(aim.getPos());
+		client.gameRenderer.updateCrosshairTarget(1f);
+		boolean inSight = client.crosshairTarget instanceof BlockHitResult seen && seen.getType() == HitResult.Type.BLOCK && seen.getBlockPos().equals(container);
+		lastReopenByKey = inSight;
+		HoardEyeClient.LOGGER.info("Box picker: reopening {}, try {}, {}m away, holding {}, {}, looking {} {}, step tick {}", container.toShortString(), reopenTries,
+				String.format(Locale.ROOT, "%.1f", lastReopenDistance), p.getMainHandStack().getItem(), inSight ? "crosshair on it" : "not in sight, clicking anyway",
+				String.format(Locale.ROOT, "%.1f", p.getYaw()), String.format(Locale.ROOT, "%.1f", p.getPitch()), ticks);
+		if (inSight) {
+			// The key does nothing at all while the game thinks a block is still being broken.
+			if (client.interactionManager.isBreakingBlock()) {
+				breaking = false;
+				client.interactionManager.cancelBlockBreaking();
+			}
+			((MinecraftClientInvoker) client).hoardeye$doItemUse();
+		} else {
+			// A server hiding it, say: it did open for you, so try the place you clicked.
+			swing(p, client.interactionManager.interactBlock(p, Hand.MAIN_HAND, aim));
+		}
+	}
+
+	/** An empty hand if there is one, as nothing can get in the way of opening; failing that anything that isn't a block. */
+	private static int handForClicking(PlayerInventory inv) {
+		for (int i = 0; i < 9; i++) if (inv.getStack(i).isEmpty()) return i;
+		if (!(inv.getStack(savedSelected).getItem() instanceof BlockItem)) return savedSelected;
+		for (int i = 0; i < 9; i++) if (!(inv.getStack(i).getItem() instanceof BlockItem)) return i;
+		return savedSelected;
+	}
+
+	/**
+	 * Somewhere on the block a person could really click from here: first where you clicked it yourself, then whichever
+	 * parts of it are in view. An ender chest is lower and narrower than a full block, and might be above your head.
+	 */
+	private static BlockHitResult aimAt(ClientPlayerEntity p, ClientWorld world, BlockPos pos, int attempt, BlockHitResult yours) {
+		Vec3d eye = p.getEyePos();
+		BlockHitResult own = yours != null && yours.getBlockPos().equals(pos) ? yours : null;
+		List<BlockHitResult> found = new ArrayList<>();
+		var shape = world.getBlockState(pos).getOutlineShape(world, pos);
+		double reach = reach(p);
+		if (!shape.isEmpty()) {
+			Box box = shape.getBoundingBox().offset(pos);
+			Vec3d c = box.getCenter();
+			// Well inside the edges, so a rounded angle can't land on a different face than the one meant.
+			double dx = box.getLengthX() * 0.2, dy = box.getLengthY() * 0.2, dz = box.getLengthZ() * 0.2;
+			Vec3d[] points = {c.add(0, dy, 0), c, c.add(0, -dy, 0), c.add(dx, 0, 0), c.add(-dx, 0, 0), c.add(0, 0, dz), c.add(0, 0, -dz)};
+			for (Vec3d point : points) {
+				// A little past it, so the ray reaches the block's surface.
+				Vec3d end = eye.add(point.subtract(eye).multiply(1.2));
+				BlockHitResult ray = world.raycast(new RaycastContext(eye, end, RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+				if (ray.getType() == HitResult.Type.BLOCK && ray.getBlockPos().equals(pos) && eye.distanceTo(ray.getPos()) <= reach) found.add(ray);
+			}
+		}
+		if (own != null && eye.distanceTo(own.getPos()) <= reach) found.add(0, own);
+		if (!found.isEmpty()) return found.get(attempt % found.size());
+		// Nothing in view that we know of. It did open for you, so try anyway.
+		if (own != null) return own;
+		double top = shape.isEmpty() ? 0.95 : shape.getMax(Direction.Axis.Y);
+		return new BlockHitResult(new Vec3d(pos.getX() + 0.5, pos.getY() + top, pos.getZ() + 0.5), Direction.UP, pos, false);
+	}
+
+	private static void putBack(MinecraftClient client, ClientPlayerEntity p) {
+		PlayerInventory inv = p.getInventory();
+		ScreenHandler h = p.currentScreenHandler;
+		switch (stage) {
+			case PREPARE -> {
+				if (!ready()) return;
+				// Undo the shuffling first, newest first, so the hotbar is as it was.
+				for (int i = swaps.size() - 1; i >= 0; i--) {
+					int[] swap = swaps.get(i);
+					int id = slotOf(h, inv, swap[0]);
+					if (id >= 0) click(client, h, id, swap[1], SlotActionType.SWAP);
+				}
+				swaps.clear();
+				putTarget = -1;
+				int box = boxSecured ? findReturnedBox(inv) : findUnplacedBox(inv);
+				if (box >= 0) {
+					if (request.sourceIsInventory()) {
+						int from = slotOf(h, inv, box), to = slotOf(h, inv, request.inventoryIndex());
+						if (from >= 0 && to >= 0) {
+							move(client, h, from, to);
+							putTarget = to;
+						}
+					} else if (request.container() != null && h.syncId == containerSyncId && matchesContainer(h, p)) {
+						Slot own = h.slots.get(request.sourceSlot());
+						int to = own.getStack().isEmpty() ? own.id : firstEmptyContainerSlot(h, inv);
+						if (to < 0) {
+							notes.add(tr("chest_full"));
+						} else {
+							if (to != own.id) notes.add(tr("other_slot", to + 1));
+							move(client, h, slotOf(h, inv, box), to);
+							putTarget = to;
+						}
+					} else if (!grabbing) {
+						notes.add(tr("box_kept"));
+					}
+				}
+				inv.setSelectedSlot(savedSelected);
+				if (boxBackTick < 0) boxBackTick = totalTicks;
+				ask(p, true);
+				detail = tr("detail.checking");
+				stage(Stage.VERIFY);
+			}
+			case VERIFY -> {
+				if (!answered(client)) return;
+				if (!h.getCursorStack().isEmpty() && fixes++ < MAX_FIXES) {
+					fixDesync(client, p, h);
+					return;
+				}
+				ItemStack there = putTarget >= 0 && putTarget < h.slots.size() ? h.slots.get(putTarget).getStack() : ItemStack.EMPTY;
+				boolean inPlace = putTarget >= 0 && there.isOf(boxItem) && (isReturningBox(there) || !boxSecured && ItemStack.areEqual(there, request.box()));
+				boolean stillOnMe = (boxSecured ? findReturnedBox(inv) : findUnplacedBox(inv)) >= 0;
+				if (putTarget >= 0 && !inPlace && stillOnMe && putBackTries++ < 2) {
+					// The server didn't take it: the screen had shut, or opened again. From what's really there now.
+					if (!barrier.screenConfirmed() && request.container() != null) go(Step.REOPEN);
+					else stage(Stage.PREPARE);
+					return;
+				}
+				if (putTarget >= 0 && !inPlace) notes.add(tr("not_confirmed"));
+				returned = inPlace;
+				if (request.fromInventoryScreen() && client.currentScreen == null) client.setScreen(new InventoryScreen(p));
+				// Only "not ok" if a box that was out can't be accounted for; a note says what else happened.
+				boolean accounted = !boxPlaced || boxSecured;
+				if (inPlace && boxPlaced) boxesBack++;
+				endRun(client, p, accounted && (inPlace || !boxPlaced || grabbing || stillOnMe));
+			}
+			default -> stage(Stage.PREPARE);
+		}
+	}
+
+	/** The box itself, never placed, wherever it is in the inventory now. */
+	private static int findUnplacedBox(PlayerInventory inv) {
+		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) if (ItemStack.areEqual(inv.getStack(i), request.box()) && !request.box().isEmpty()) return i;
+		return -1;
+	}
+
+	private static int firstEmptyContainerSlot(ScreenHandler h, PlayerInventory inv) {
+		for (Slot s : h.slots) if (s.inventory != inv && s.getStack().isEmpty() && s.canInsert(request.box())) return s.id;
+		return -1;
 	}
 
 	/** The same for your inventory, last of all, wherever you've ended up. */
 	private static void arrangeInventory(MinecraftClient client, ClientPlayerEntity p) {
-		if (!ready()) return;
 		ScreenHandler h = p.currentScreenHandler;
 		PlayerInventory inv = p.getInventory();
-		List<Integer> scope = new ArrayList<>();
-		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) scope.add(slotOf(h, inv, i));
-		scope.removeIf(id -> id < 0);
 		Map<Integer, ItemStack> pins = new LinkedHashMap<>();
 		finalPins.forEach((index, stack) -> {
 			int id = slotOf(h, inv, index);
 			if (id >= 0) pins.put(id, stack);
 		});
+		if (stage == Stage.VERIFY) {
+			if (!answered(client)) return;
+			if (!h.getCursorStack().isEmpty() && fixes++ < MAX_FIXES) {
+				fixDesync(client, p, h);
+				return;
+			}
+			// The server's copy: anything not where it was put goes round again from what's really there.
+			boolean off = false;
+			for (Map.Entry<Integer, ItemStack> pin : pins.entrySet()) {
+				off |= !arrangeSkip.contains(pin.getKey()) && !ItemStack.areEqual(h.getSlot(pin.getKey()).getStack(), pin.getValue());
+			}
+			if (off && ++putBackTries <= 2) {
+				retrying();
+				stage(Stage.PREPARE);
+				return;
+			}
+			if (!arrangeSkip.isEmpty() || off) notes.add(tr("not_arranged"));
+			finalPins = new LinkedHashMap<>();
+			standDown(client, p);
+			finish(client);
+			return;
+		}
+		if (!ready()) return;
+		List<Integer> scope = new ArrayList<>();
+		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) scope.add(slotOf(h, inv, i));
+		scope.removeIf(id -> id < 0);
 		if (arrangeOne(client, h, scope, pins)) {
 			acted();
 			return;
 		}
-		if (!arrangeSkip.isEmpty()) notes.add(Text.translatable("hoardeye.grab.not_arranged").getString());
-		finalPins = new LinkedHashMap<>();
-		stop(client);
-		finish(client);
+		ask(p, true);
+		stage(Stage.VERIFY);
 	}
 
 	/**
@@ -1386,511 +2325,80 @@ public final class BoxGrab {
 		return -1;
 	}
 
-	/** Only when the server has confirmed the work is done does it go on, and only then does the box get broken. */
-	private static void check(MinecraftClient client, ClientPlayerEntity p) {
-		ScreenHandler h = p.currentScreenHandler;
-		if (!workingOn(h)) {
-			notes.add(Text.translatable("hoardeye.grab.closed_early").getString());
-			if (looseRun) endRun(client, p, true);
-			else go(Step.BREAK);
-			return;
-		}
-		boolean answered = inventorySyncs != syncAsked;
-		if (!answered && ticks <= 20 + 2 * latencyTicks(client, p)) return;
-		if (!ready()) return;
-		boolean more = false;
-		if (checking == Phase.BUNDLES) {
-			List<BundlePick> picks = request.bundlePicks();
-			for (int n = 0; n < picks.size(); n++) {
-				int stillIn = countInBundle(h.slots.get(picks.get(n).slot()).getStack(), picks.get(n).item());
-				bundleLeft[n] = Math.max(0, picks.get(n).amount() - (bundleBase[n] - stillIn));
-				more |= bundleLeft[n] > 0 && stillIn > 0;
-			}
-			if (more && answered && ++takeTries < MAX_TAKE_TRIES) {
-				nextBundle = 0;
-				acted();
-				go(Step.BUNDLES);
-				return;
-			}
-		} else if (checking == Phase.TAKE) {
-			for (int i = 0; i < left.length; i++) {
-				int want = request.want()[i];
-				if (want <= 0) {
-					left[i] = 0;
-					continue;
-				}
-				ItemStack here = h.slots.get(i).getStack(), was = request.contents().get(i);
-				left[i] = ItemStack.areItemsAndComponentsEqual(here, was) ? Math.max(0, here.getCount() - Math.max(0, shouldRemain[i])) : 0;
-				more |= left[i] > 0;
-			}
-			if (more && answered && ++takeTries < MAX_TAKE_TRIES) {
-				nextWant = 0;
-				acted();
-				go(Step.TAKE);
-				return;
-			}
-		} else if (checking == Phase.STORE) {
-			boolean inventoryHasMore = false;
-			for (int d = 0; d < storeLeft.length; d++) {
-				ItemStack kind = request.deposits().get(d);
-				int in = countIn(h, kind) - storeBase[d];
-				storeLeft[d] = Math.max(0, kind.getCount() - in);
-				inventoryHasMore |= storeLeft[d] > 0;
-			}
-			if (inventoryHasMore && answered && ++takeTries < MAX_TAKE_TRIES) {
-				nextStore = 0;
-				acted();
-				go(Step.STORE);
-				return;
-			}
-			for (int d = 0; d < storeLeft.length; d++) {
-				ItemStack kind = request.deposits().get(d);
-				int in = kind.getCount() - storeLeft[d];
-				if (in > 0) storedTotals.merge(kind.getName().getString(), in, Integer::sum);
-				if (storeLeft[d] > 0) notes.add(Text.translatable("hoardeye.grab.not_stored", storeLeft[d], kind.getName()).getString());
-			}
-		}
-		nextPhase(client, p);
-	}
+	// ---- Ending ----
 
-	private static void closeBox(MinecraftClient client, ClientPlayerEntity p) {
-		lastTakeTries = takeTries + 1;
-		p.closeHandledScreen();
-		acted();
-		go(Step.BREAK);
-	}
-
-	private static int quickMove(MinecraftClient client, ScreenHandler h, Slot slot) {
-		client.interactionManager.clickSlot(h.syncId, slot.id, 0, SlotActionType.QUICK_MOVE, client.player);
-		return 1;
-	}
-
-	/** Moves part of a stack, in whichever way needs fewer clicks. Returns the clicks used. */
-	private static int movePart(MinecraftClient client, ClientPlayerEntity p, ScreenHandler h, Slot source, int amount, boolean intoBox) {
-		PlayerInventory inv = p.getInventory();
-		ItemStack item = source.getStack().copy();
-		int count = item.getCount(), used = 1;
-		click(client, h, source.id, 0, SlotActionType.PICKUP);
-		Slot single = roomFor(h, inv, item, amount, intoBox);
-		if (amount <= count - amount && single != null) {
-			for (int n = 0; n < amount; n++, used++) click(client, h, single.id, 1, SlotActionType.PICKUP);
-		} else {
-			for (int n = 0; n < count - amount; n++, used++) click(client, h, source.id, 1, SlotActionType.PICKUP);
-			for (int guard = 0; !h.getCursorStack().isEmpty() && guard < 36; guard++) {
-				Slot next = roomFor(h, inv, item, 1, intoBox);
-				if (next == null) break;
-				click(client, h, next.id, 0, SlotActionType.PICKUP);
-				used++;
-			}
-		}
-		if (!h.getCursorStack().isEmpty()) {
-			click(client, h, source.id, 0, SlotActionType.PICKUP);
-			used++;
-		}
-		return used;
-	}
-
-	private static Slot roomFor(ScreenHandler h, PlayerInventory inv, ItemStack item, int amount, boolean intoBox) {
-		Slot empty = null;
-		for (Slot s : h.slots) {
-			if (intoBox ? s.inventory == inv : (s.inventory != inv || s.getIndex() >= PlayerInventory.MAIN_SIZE)) continue;
-			ItemStack here = s.getStack();
-			if (here.isEmpty()) {
-				if (empty == null || !intoBox && s.getIndex() >= 9 && empty.getIndex() < 9) empty = s;
-			} else if (ItemStack.areItemsAndComponentsEqual(here, item) && here.getCount() + amount <= here.getMaxCount()) {
-				return s;
-			}
-		}
-		return empty;
-	}
-
-	private static void breakBox(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
-		BlockState state = world.getBlockState(spot);
-		if (!(state.getBlock() instanceof ShulkerBoxBlock)) {
-			client.interactionManager.cancelBlockBreaking();
-			breaking = false;
-			attacked = false;
-			go(Step.COLLECT);
-			return;
-		}
-		Vec3d center = Vec3d.ofCenter(spot);
-		if (p.getEyePos().distanceTo(center) > REACH + 1) {
-			stop(client);
-			report(client, false, Text.translatable("hoardeye.grab.left_box", spot.toShortString()).getString());
-			return;
-		}
-		if (ticks > 400) {
-			stop(client);
-			report(client, false, Text.translatable("hoardeye.grab.not_broken", spot.toShortString()).getString());
-			return;
-		}
-		// Your inventory filled up (picked something up, say): a broken box would have nowhere to go. Leave it standing.
-		if (!hasEmptySlot(p.getInventory())) {
-			stop(client);
-			report(client, false, Text.translatable("hoardeye.grab.full_no_break", spot.toShortString()).getString());
-			return;
-		}
-		Direction side = Direction.getFacing(p.getEyePos().subtract(center));
-		if (!burstRun || !attacked) look(p, center.add(Vec3d.of(side.getVector()).multiply(0.5)));
-		if (!attacked) {
-			if (!ready()) return;
-			holdBestTool(client, p);
-			breaking = true;
-			attacked = true;
-			// Left over from the last box's break, and it would only run down while this one sat waiting.
-			((com.greysworkshop.hoardeye.mixin.InteractionManagerAccessor) client.interactionManager).hoardeye$setBreakCooldown(0);
-			client.interactionManager.attackBlock(spot, side);
-			if (burstRun) {
-				// A stop sent early isn't refused: the server finishes the break itself as soon as the tool could have.
-				// Only for a quick break, so a slow one can't finish after you've been pulled away from it.
-				// Worked out from the tool itself: efficiency only reaches the player's stats a tick after it's in hand.
-				float delta = Math.max(state.calcBlockBreakingDelta(p, world, spot), breakSpeed(p.getMainHandStack()) / 60f);
-				if (delta < 1 && delta >= 0.3f) {
-					p.networkHandler.sendPacket(new PlayerActionC2SPacket(PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, spot, side));
-				}
-				// The burst is over: your view never moved, and the server sees it go straight back.
-				p.setYaw(savedYaw);
-				p.setPitch(savedPitch);
-			}
-		} else {
-			// A tool's enchantments only reach your stats a moment after it's in hand, and a break this short would be over
-			// by then. Count what the tool can really do; the server goes by the same tool, and finishes it itself if it disagrees.
-			float now = state.calcBlockBreakingDelta(p, world, spot), real = breakSpeed(p.getMainHandStack()) / 60f;
-			if (real > now && p.isOnGround() && !p.isSubmergedInWater()) {
-				var manager = (com.greysworkshop.hoardeye.mixin.InteractionManagerAccessor) client.interactionManager;
-				manager.hoardeye$setBreakingProgress(manager.hoardeye$getBreakingProgress() + real - now);
-			}
-			client.interactionManager.updateBlockBreakingProgress(spot, side);
-		}
-		p.swingHand(Hand.MAIN_HAND);
-	}
-
-	private static boolean hasEmptySlot(PlayerInventory inv) {
-		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) if (inv.getStack(i).isEmpty()) return true;
-		return false;
-	}
-
-	private static void holdBestTool(MinecraftClient client, ClientPlayerEntity p) {
-		PlayerInventory inv = p.getInventory();
-		int tool = bestTool(inv);
-		if (tool < 0) return;
-		if (tool < 9) {
-			inv.setSelectedSlot(tool);
-			return;
-		}
-		int hand = inv.getSelectedSlot();
-		ScreenHandler h = p.playerScreenHandler;
-		click(client, h, slotOf(h, inv, tool), hand, SlotActionType.SWAP);
-		swaps.add(new int[]{tool, hand});
-	}
-
-	private static void collect(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
-		if (findBox(p.getInventory()) >= 0) {
-			boxInHandTick = totalTicks;
-			acted();
-			// It never left the hand: the server refused the burst.
-			if (resynced) {
-				burstWorks = false;
-				notes.add(Text.translatable("hoardeye.grab.burst_failed").getString());
-			}
-			walk(client, false);
-			go(Step.REOPEN);
-			return;
-		}
-		// The server put the block back: it didn't really break.
-		if (world.getBlockState(spot).getBlock() instanceof ShulkerBoxBlock && ticks > 2) {
-			walk(client, false);
-			go(Step.BREAK);
-			return;
-		}
-		ItemEntity drop = world.getEntitiesByClass(ItemEntity.class, new Box(spot).expand(8), e -> e.getStack().isOf(boxItem)).stream()
-				.min(Comparator.comparingDouble(e -> e.squaredDistanceTo(p))).orElse(null);
-		if (ticks > COLLECT_TIMEOUT || (drop == null && ticks > 100)) {
-			stop(client);
-			report(client, false, Text.translatable(drop == null ? "hoardeye.grab.box_gone" : "hoardeye.grab.left_drop",
-					spot.toShortString()).getString());
-			return;
-		}
-		if (drop == null) {
-			// By now the drop should be in sight. If not, what we guessed may be wrong, so ask.
-			if (burstRun && !resynced && ticks > 6 + 2 * latencyTicks(client, p)) {
-				resynced = true;
-				resync(p);
-			}
-			return;
-		}
-		if (p.getBoundingBox().expand(1, 0.5, 1).intersects(drop.getBoundingBox())) {
-			walk(client, false);
-			return;
-		}
-		Vec3d d = drop.getEntityPos().subtract(p.getEntityPos());
-		p.setYaw((float) (MathHelper.atan2(d.z, d.x) * 180 / Math.PI) - 90);
-		walk(client, true);
-		client.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
-	}
-
-	private static void walk(MinecraftClient client, boolean on) {
-		if (!on && !walking) return;
-		walking = on;
-		client.options.forwardKey.setPressed(on);
-		if (!on) client.options.jumpKey.setPressed(false);
-	}
-
-	/** The inventory slot the box came back to, or -1. */
-	private static int findBox(PlayerInventory inv) {
-		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) {
-			ItemStack s = inv.getStack(i);
-			if (!s.isOf(boxItem) || otherBoxes.contains(i)) continue;
-			if (grabbing) return i;
-			if (java.util.Objects.equals(s.get(DataComponentTypes.CUSTOM_NAME), boxName)) return i;
-		}
-		return -1;
-	}
-
-	private static void reopen(MinecraftClient client, ClientPlayerEntity p, ClientWorld world) {
-		BlockPos container = request.container();
-		if (container == null) {
-			go(Step.PUT_BACK);
-			putBack(client, p);
-			return;
-		}
-		ScreenHandler h = p.currentScreenHandler;
-		if (h != p.playerScreenHandler && !(h instanceof ShulkerBoxScreenHandler)) {
-			walk(client, false);
-			if (h.getRevision() != 0 && ready()) {
-				go(Step.PUT_BACK);
-				putBack(client, p);
-			}
-			return;
-		}
-		double distance = p.getEyePos().distanceTo(Vec3d.ofCenter(container));
-		Vec3d back = standAt.subtract(p.getEntityPos());
-		boolean canStepBack = Math.hypot(back.x, back.z) > 0.4;
-		if (ticks > REOPEN_TIMEOUT || (distance > REACH + 1 && !canStepBack)) {
-			walk(client, false);
-			notes.add(Text.translatable("hoardeye.grab.not_reopened").getString());
-			request = new Request(request.sourceSlot(), request.sourceIsInventory(), request.inventoryIndex(), request.box(), request.contents(),
-					request.want(), null, request.containerSlots(), false, request.deposits(), request.tidy(), request.loose(), request.bundlePicks(), request.pins());
-			go(Step.PUT_BACK);
-			putBack(client, p);
-			return;
-		}
-		// Getting the box may have taken you out of reach of a chest you were already at the edge of.
-		if (distance > REACH && canStepBack) {
-			p.setYaw((float) (MathHelper.atan2(back.z, back.x) * 180 / Math.PI) - 90);
-			walk(client, true);
-			client.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
-			return;
-		}
-		walk(client, false);
-		if (p.isSneaking()) return;
-		// A click is two ticks, as it is by hand: turn, so the server has seen where you're looking, then press the key.
-		if (reopenAim != null) {
-			clickContainer(client, p, world, container);
-			return;
-		}
-		// Once, then again when an answer is overdue: a second click while the first is on its way opens the chest again,
-		// and the server would throw away everything sent to the first one. Each retry looks at somewhere else on it.
-		if ((!clicked && ready()) || (clicked && ticks - reopenClickTick >= 12 + 2 * latencyTicks(client, p))) {
-			clicked = true;
-			reopenClickTick = ticks;
-			acted();
-			// You opened it with this in your hand, not with the box you've just picked up.
-			p.getInventory().setSelectedSlot(handForClicking(p.getInventory()));
-			reopenAim = aimAt(p, world, container, reopenTries);
-			Vec3d d = reopenAim.getPos().subtract(p.getEyePos());
-			p.setYaw((float) (MathHelper.atan2(d.z, d.x) * 180 / Math.PI) - 90);
-			p.setPitch((float) -(MathHelper.atan2(d.y, Math.sqrt(d.x * d.x + d.z * d.z)) * 180 / Math.PI));
-		}
-	}
-
-	private static void clickContainer(MinecraftClient client, ClientPlayerEntity p, ClientWorld world, BlockPos container) {
-		BlockHitResult aim = reopenAim;
-		reopenAim = null;
-		reopenTries++;
-		lastReopenAim = aim;
-		lastReopenDistance = p.getEyePos().distanceTo(aim.getPos());
-		client.gameRenderer.updateCrosshairTarget(1f);
-		boolean inSight = client.crosshairTarget instanceof BlockHitResult seen && seen.getType() == HitResult.Type.BLOCK && seen.getBlockPos().equals(container);
-		lastReopenByKey = inSight;
-		HoardEyeClient.LOGGER.info("Box picker: reopening {}, try {}, {}m away, holding {}, {}, looking {} {}, step tick {}", container.toShortString(), reopenTries,
-				String.format(java.util.Locale.ROOT, "%.1f", lastReopenDistance), p.getMainHandStack().getItem(), inSight ? "crosshair on it" : "not in sight, clicking anyway",
-				String.format(java.util.Locale.ROOT, "%.1f", p.getYaw()), String.format(java.util.Locale.ROOT, "%.1f", p.getPitch()), ticks);
-		if (inSight) {
-			// The key does nothing at all while the game thinks a block is still being broken.
-			if (client.interactionManager.isBreakingBlock()) client.interactionManager.cancelBlockBreaking();
-			((com.greysworkshop.hoardeye.mixin.MinecraftClientInvoker) client).hoardeye$doItemUse();
-		} else {
-			// A server hiding it, say: it did open for you, so try the place you clicked.
-			client.interactionManager.interactBlock(p, Hand.MAIN_HAND, aim);
-			p.swingHand(Hand.MAIN_HAND);
-		}
-		if (burstRun && !walking) {
-			p.setYaw(savedYaw);
-			p.setPitch(savedPitch);
-		}
-	}
-
-	/** An empty hand if there is one, as nothing can get in the way of opening; failing that anything that isn't a block. */
-	private static int handForClicking(PlayerInventory inv) {
-		for (int i = 0; i < 9; i++) if (inv.getStack(i).isEmpty()) return i;
-		if (!(inv.getStack(savedSelected).getItem() instanceof net.minecraft.item.BlockItem)) return savedSelected;
-		for (int i = 0; i < 9; i++) if (!(inv.getStack(i).getItem() instanceof net.minecraft.item.BlockItem)) return i;
-		return savedSelected;
-	}
-
-	/**
-	 * Somewhere on the block a person could really click from here: first where you clicked it yourself, then whichever
-	 * parts of it are in view. An ender chest is lower and narrower than a full block, and might be above your head.
-	 */
-	private static BlockHitResult aimAt(ClientPlayerEntity p, ClientWorld world, BlockPos pos, int attempt) {
-		Vec3d eye = p.getEyePos();
-		BlockHitResult own = openedFrom != null && openedFrom.getBlockPos().equals(pos) ? openedFrom : null;
-		List<BlockHitResult> found = new ArrayList<>();
-		var shape = world.getBlockState(pos).getOutlineShape(world, pos);
-		if (!shape.isEmpty()) {
-			Box box = shape.getBoundingBox().offset(pos);
-			Vec3d c = box.getCenter();
-			// Well inside the edges, so a rounded angle can't land on a different face than the one meant.
-			double dx = box.getLengthX() * 0.2, dy = box.getLengthY() * 0.2, dz = box.getLengthZ() * 0.2;
-			Vec3d[] points = {c, c.add(0, dy, 0), c.add(0, -dy, 0), c.add(dx, 0, 0), c.add(-dx, 0, 0), c.add(0, 0, dz), c.add(0, 0, -dz)};
-			for (Vec3d point : points) {
-				// A little past it, so the ray reaches the block's surface.
-				Vec3d end = eye.add(point.subtract(eye).multiply(1.2));
-				BlockHitResult ray = world.raycast(new RaycastContext(eye, end, RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
-				if (ray.getType() == HitResult.Type.BLOCK && ray.getBlockPos().equals(pos) && eye.distanceTo(ray.getPos()) <= REACH) found.add(ray);
-			}
-		}
-		if (own != null && eye.distanceTo(own.getPos()) <= REACH) found.add(own);
-		if (!found.isEmpty()) return found.get(attempt % found.size());
-		// Nothing in view that we know of. It did open for you, so try anyway.
-		if (own != null) return own;
-		double top = shape.isEmpty() ? 0.95 : shape.getMax(Direction.Axis.Y);
-		return new BlockHitResult(new Vec3d(pos.getX() + 0.5, pos.getY() + top, pos.getZ() + 0.5), Direction.UP, pos, false);
-	}
-
-	private static void putBack(MinecraftClient client, ClientPlayerEntity p) {
-		PlayerInventory inv = p.getInventory();
-		ScreenHandler h = p.currentScreenHandler;
-		// Undo the shuffling first, newest first, so the hotbar is as it was.
-		for (int i = swaps.size() - 1; i >= 0; i--) {
-			int[] swap = swaps.get(i);
-			click(client, h, slotOf(h, inv, swap[0]), swap[1], SlotActionType.SWAP);
-			if (otherBoxes.remove(swap[0])) otherBoxes.add(swap[1]);
-		}
-		swaps.clear();
-
-		int box = findBox(inv);
-		if (box < 0) box = inv.getStack(hotbar).isOf(boxItem) ? hotbar : -1;
-		boolean returned = false, tookItOut = request.sourceIsInventory() || boxOutTick >= 0;
-		boolean sameMenu = request.containerSlots() < 0 || containerSlotCount(h, inv) == request.containerSlots();
-		if (box >= 0) {
-			if (request.sourceIsInventory()) {
-				move(client, h, slotOf(h, inv, box), slotOf(h, inv, request.inventoryIndex()));
-				returned = true;
-			} else if (request.container() != null && h != p.playerScreenHandler && sameMenu) {
-				Slot target = h.slots.get(request.sourceSlot());
-				if (target.getStack().isEmpty()) {
-					move(client, h, slotOf(h, inv, box), target.id);
-				} else {
-					click(client, h, slotOf(h, inv, box), 0, SlotActionType.QUICK_MOVE);
-				}
-				returned = findBox(inv) < 0;
-				if (!returned) notes.add(Text.translatable("hoardeye.grab.chest_full").getString());
-			} else if (!grabbing) {
-				notes.add(Text.translatable("hoardeye.grab.box_kept").getString());
-			}
-		}
-		// No chest to reopen, which would have corrected everything guessed in a burst.
-		// Any other time it's how we know, as soon as the server does, that the box went in.
-		syncAsked = inventorySyncs;
-		resync(p);
-		inv.setSelectedSlot(savedSelected);
-		// The clicks above are only the client's guess until the server answers, so nothing is claimed yet.
-		claimedBack = returned;
-		hadBox = box >= 0;
-		settleTicks = 8 + 2 * latencyTicks(client, p);
-		boxBackTick = totalTicks;
-		breaking = false;
-		walk(client, false);
-		p.setYaw(savedYaw);
-		p.setPitch(savedPitch);
-		if (request.fromInventoryScreen() && client.currentScreen == null) client.setScreen(new InventoryScreen(p));
-		go(Step.SETTLE);
-	}
-
-	private static int latencyTicks(MinecraftClient client, ClientPlayerEntity p) {
-		var entry = client.getNetworkHandler() == null ? null : client.getNetworkHandler().getPlayerListEntry(p.getUuid());
-		return entry == null ? 0 : Math.min(40, entry.getLatency() / 50 + 1);
-	}
-
-	/** The server has had time to answer: now say what really happened. */
-	private static void settle(MinecraftClient client, ClientPlayerEntity p) {
-		if (inventorySyncs == syncAsked && ticks < settleTicks) return;
-		PlayerInventory inv = p.getInventory();
-		boolean returned;
-		if (request.sourceIsInventory()) {
-			returned = inv.getStack(request.inventoryIndex()).isOf(boxItem);
-		} else {
-			boolean stillOnMe = findBox(inv) >= 0;
-			// The server didn't take it (the chest closed, or it opened again). One more go before giving up.
-			if (claimedBack && stillOnMe && putBackTries++ < 2) {
-				go(Step.REOPEN);
-				return;
-			}
-			returned = claimedBack && !stillOnMe;
-			if (claimedBack && stillOnMe) notes.add(Text.translatable("hoardeye.grab.not_confirmed").getString());
-		}
-		tally(inv);
-		// Something fell short, or the screen numbers were off: next time go step by step.
-		if (burstRun && burstWorks && !notes.isEmpty()) burstWorks = false;
-		if (burstRun && !burstWorks && !notes.contains(Text.translatable("hoardeye.grab.burst_failed").getString())) {
-			notes.add(Text.translatable("hoardeye.grab.burst_failed").getString());
-		}
-		if (returned) boxesBack++;
-		int outFor = boxOutTick < 0 ? 0 : boxBackTick - boxOutTick;
-		noteTime();
-		stop(client);
-		lastBoxOutTicks = outFor;
-		lastTicks = boxBackTick;
-		lastGroundTicks = boxInHandTick < 0 || boxOutTick < 0 ? 0 : boxInHandTick - boxOutTick;
-		lastBurst = burstRun;
-		anyTidy |= request.tidy();
-		if (burstRun) lastTakeTries = 1;
-		// Only "not ok" if the box itself can't be accounted for; a note says what else happened.
-		boolean ok = hadBox || !(request.sourceIsInventory() || boxOutTick >= 0);
-		queueFailed |= !ok || (!returned && boxOutTick >= 0);
-		if (queueFailed) queue.clear();
-		startNext(client);
-	}
-
-	/** The container itself is done: nothing left the chest, so nothing needs putting back. */
+	/** One part of the plan is over: count what came, hand the view back, and go on to the next part. */
 	private static void endRun(MinecraftClient client, ClientPlayerEntity p, boolean ok) {
 		tally(p.getInventory());
-		stop(client);
-		lastGroundTicks = 0;
+		lastTicks = totalTicks;
+		lastBoxOutTicks = boxOutTick < 0 ? 0 : (boxBackTick >= 0 ? boxBackTick : totalTicks) - boxOutTick;
+		lastGroundTicks = boxOutTick < 0 || boxInHandTick < 0 ? 0 : boxInHandTick - boxOutTick;
+		anyTidy |= request.tidy();
 		queueFailed |= !ok;
 		if (queueFailed) queue.clear();
+		noteTime();
+		standDown(client, p);
 		startNext(client);
+	}
+
+	/** The view and the hotbar back as they were before this part. The controls stay taken until the whole plan is done. */
+	private static void standDown(MinecraftClient client, ClientPlayerEntity p) {
+		cancelBreak(client);
+		drive = null;
+		if (p != null) {
+			p.setYaw(savedYaw);
+			p.setPitch(savedPitch);
+			p.getInventory().setSelectedSlot(savedSelected);
+		}
+		step = Step.IDLE;
+	}
+
+	/** Gives back the keys and the mouse. Presses made meanwhile are thrown away, so a Q pressed during it does nothing later. */
+	private static void releaseControls(MinecraftClient client) {
+		controlling = false;
+		drive = null;
+		KeyBinding.unpressAll();
+		if (client.currentScreen == null) KeyBinding.updatePressedStates();
+	}
+
+	/** Stops right now and says why: where the box is, if it's out. */
+	private static void abort(MinecraftClient client, String why) {
+		ClientPlayerEntity p = client.player;
+		notes.remove(tr("stopped"));
+		HoardEyeClient.LOGGER.warn("Box picker: stopped in {} {}: {}", step, stage, why);
+		if (p != null && request != null) tally(p.getInventory());
+		lastTicks = totalTicks;
+		lastBoxOutTicks = boxOutTick < 0 ? 0 : totalTicks - boxOutTick;
+		lastGroundTicks = boxOutTick < 0 || boxInHandTick < 0 ? 0 : boxInHandTick - boxOutTick;
+		queue.clear();
+		queueFailed = true;
+		noteTime();
+		standDown(client, p);
+		finalPins = new LinkedHashMap<>();
+		releaseControls(client);
+		report(client, false, why);
 	}
 
 	/** Everything's finished: one message for all of it. */
 	private static void finish(MinecraftClient client) {
 		List<String> parts = new ArrayList<>();
-		parts.add(gotTotals.isEmpty() ? (storedTotals.isEmpty() && !anyTidy ? Text.translatable("hoardeye.grab.got_nothing").getString() : "")
-				: Text.translatable("hoardeye.grab.got", join(gotTotals)).getString());
-		if (!storedTotals.isEmpty()) parts.add(Text.translatable("hoardeye.grab.stored", join(storedTotals)).getString());
-		if (boxesBack == 1) parts.add(Text.translatable("hoardeye.grab.back").getString());
-		else if (boxesBack > 1) parts.add(Text.translatable("hoardeye.grab.back_many", boxesBack).getString());
+		parts.add(gotTotals.isEmpty() ? (storedTotals.isEmpty() && !anyTidy ? tr("got_nothing") : "") : tr("got", join(gotTotals)));
+		if (!storedTotals.isEmpty()) parts.add(tr("stored", join(storedTotals)));
+		if (boxesBack == 1) parts.add(tr("back"));
+		else if (boxesBack > 1) parts.add(tr("back_many", boxesBack));
 		if (grabbing) {
 			parts.clear();
-			parts.add(Text.translatable("hoardeye.grab.grabbed").getString());
+			parts.add(tr("grabbed"));
 			grabbing = false;
 		}
 		parts.removeIf(String::isEmpty);
 		// The job's done, so the chest shuts, as you'd shut it. If something went wrong or you stopped it, it's left open for you.
 		ClientPlayerEntity p = client.player;
-		if (p != null && !queueFailed && notes.isEmpty() && !stopRequested && !testKeepOpen && p.currentScreenHandler != p.playerScreenHandler) p.closeHandledScreen();
+		if (p != null && !queueFailed && notes.isEmpty() && !stopRequested && !testKeepOpen && p.currentScreenHandler != p.playerScreenHandler
+				&& p.currentScreenHandler.getCursorStack().isEmpty()) {
+			p.closeHandledScreen();
+		}
+		releaseControls(client);
 		report(client, !queueFailed, String.join(" ", parts));
 	}
 
@@ -1899,72 +2407,6 @@ public final class BoxGrab {
 		totals.forEach((name, n) -> list.add(n + " " + name));
 		return String.join(", ", list);
 	}
-
-	private static int containerSlotCount(ScreenHandler h, PlayerInventory inv) {
-		int count = 0;
-		for (Slot s : h.slots) if (s.inventory != inv) count++;
-		return count;
-	}
-
-	/** Moves one stack between two slots with the cursor, swapping anything in the way into the first slot. */
-	private static void move(MinecraftClient client, ScreenHandler h, int from, int to) {
-		if (from == to) return;
-		click(client, h, from, 0, SlotActionType.PICKUP);
-		click(client, h, to, 0, SlotActionType.PICKUP);
-		if (!h.getCursorStack().isEmpty()) click(client, h, from, 0, SlotActionType.PICKUP);
-	}
-
-	private static void click(MinecraftClient client, ScreenHandler h, int slot, int button, SlotActionType type) {
-		client.interactionManager.clickSlot(h.syncId, slot, button, type, client.player);
-	}
-
-	private static int slotOf(ScreenHandler h, PlayerInventory inv, int index) {
-		for (Slot s : h.slots) if (s.inventory == inv && s.getIndex() == index) return s.id;
-		return -1;
-	}
-
-	private static void look(ClientPlayerEntity p, Vec3d at) {
-		Vec3d d = at.subtract(p.getEyePos());
-		double flat = Math.sqrt(d.x * d.x + d.z * d.z);
-		float yaw = (float) (MathHelper.atan2(d.z, d.x) * 180 / Math.PI) - 90;
-		float pitch = (float) -(MathHelper.atan2(d.y, flat) * 180 / Math.PI);
-		p.setYaw(yaw);
-		p.setPitch(pitch);
-		// Now, not at the end of the tick: the click that follows has to come from this direction.
-		p.networkHandler.sendPacket(new PlayerMoveC2SPacket.LookAndOnGround(yaw, pitch, p.isOnGround(), p.horizontalCollision));
-	}
-
-	/** Stops the run and hands the player back as they were. */
-	private static void stop(MinecraftClient client) {
-		if (breaking && client.interactionManager != null) {
-			breaking = false;
-			client.interactionManager.cancelBlockBreaking();
-		}
-		breaking = false;
-		walk(client, false);
-		ClientPlayerEntity p = client.player;
-		// By SETTLE the player has been handed back already and may have moved on.
-		if (p != null && step != Step.SETTLE) {
-			p.setYaw(savedYaw);
-			p.setPitch(savedPitch);
-			p.getInventory().setSelectedSlot(savedSelected);
-		}
-		lastTicks = totalTicks;
-		lastBoxOutTicks = boxOutTick < 0 ? 0 : totalTicks - boxOutTick;
-		swallowOpen = false;
-		step = Step.IDLE;
-	}
-
-	private static Map<Item, Integer> inventoryCounts(PlayerInventory inv) {
-		Map<Item, Integer> counts = new LinkedHashMap<>();
-		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) {
-			ItemStack s = inv.getStack(i);
-			if (!s.isEmpty()) counts.merge(s.getItem(), s.getCount(), Integer::sum);
-		}
-		return counts;
-	}
-
-	private static boolean anyTidy;
 
 	/** What really arrived, by counting, and anything that fell short of the pick. */
 	private static void tally(PlayerInventory inv) {
@@ -1989,7 +2431,7 @@ public final class BoxGrab {
 			if (arrived < e.getValue()) shortOf.add((e.getValue() - Math.max(arrived, 0)) + " " + name);
 		}
 		// When nothing came out at all a note already says why.
-		if (!shortOf.isEmpty() && !got.isEmpty()) notes.add(Text.translatable("hoardeye.grab.short", String.join(", ", shortOf)).getString());
+		if (!shortOf.isEmpty() && !got.isEmpty()) notes.add(tr("short", String.join(", ", shortOf)));
 	}
 
 	private static void report(MinecraftClient client, boolean ok, String message) {
@@ -1997,29 +2439,259 @@ public final class BoxGrab {
 		lastOk = clean;
 		queue.clear();
 		runTotal = 0;
-		lastMessage = notes.isEmpty() ? message : message + " " + String.join(" ", notes);
-		HoardEyeClient.LOGGER.info("Box picker: {} ({} ticks, box out {} ticks, on the ground {} ticks, {})", lastMessage, lastTicks, lastBoxOutTicks, lastGroundTicks, burstRun ? "burst" : "step by step");
+		lastMessage = notes.isEmpty() ? message : (message + " " + String.join(" ", notes)).trim();
+		HoardEyeClient.LOGGER.info("Box picker: {} ({} ticks, box out {} ticks, on the ground {} ticks, round trip {} ticks)", lastMessage, lastTicks, lastBoxOutTicks,
+				lastGroundTicks, ServerSync.rttTicks());
 		HoardEyeClient.LOGGER.info("Box picker timing, in ticks: {}", timing);
 		timing.setLength(0);
 		if (client.player == null) return;
+		BoxHud.cue(clean ? BoxHud.Cue.DONE : ok ? BoxHud.Cue.WARN : BoxHud.Cue.FAIL);
+		BoxHud.flash(clean ? BoxHud.Tone.READY : ok ? BoxHud.Tone.WAITING : BoxHud.Tone.DANGER, tr(clean ? "flash.done" : ok ? "flash.note" : "flash.failed"), lastMessage);
 		if (clean) client.player.sendMessage(Text.literal(lastMessage).formatted(Formatting.GREEN), true);
 		else client.player.sendMessage(Text.empty().append(Text.literal("[Hoard Eye] ").formatted(Formatting.GOLD))
 				.append(Text.literal(lastMessage).formatted(ok ? Formatting.YELLOW : Formatting.RED)), false);
 	}
 
-	// ---- On screen while it runs ----
+	// ---- Small things ----
 
-	public static void renderHud(DrawContext context, RenderTickCounter counter) {
-		if (step == Step.IDLE) return;
-		MinecraftClient client = MinecraftClient.getInstance();
-		TextRenderer font = client.textRenderer;
-		String text = Text.translatable("hoardeye.grab.step." + step.name().toLowerCase(java.util.Locale.ROOT)).getString();
-		if (runTotal > 1) text = runNumber + "/" + runTotal + "  " + text;
-		String stop = stopRequested ? Text.translatable("hoardeye.grab.stopping").getString() : Text.translatable("hoardeye.grab.stop_hint").getString();
-		int width = Math.max(font.getWidth(text), font.getWidth(stop)) + 12, x = (context.getScaledWindowWidth() - width) / 2, y = 8;
-		context.fill(x, y, x + width, y + 27, 0xE0101018);
-		context.drawStrokedRectangle(x, y, width, 27, 0xFF40E0FF);
-		context.drawTextWithShadow(font, text, x + 6, y + 4, 0xFFF0F0F0);
-		context.drawTextWithShadow(font, stop, x + 6, y + 15, 0xFF9AA0AC);
+	private static void go(Step next) {
+		noteTime();
+		step = next;
+		ticks = 0;
+		fixes = next == Step.BREAK || next == Step.OPEN ? fixes : 0;
+		stage(Stage.PREPARE);
+	}
+
+	/** On to the next step, which may act in this same tick. */
+	private static void goNow(Step next) {
+		go(next);
+		again = true;
+	}
+
+	private static void stage(Stage next) {
+		stage = next;
+		stageTicks = 0;
+	}
+
+	private static void stageNow(Stage next) {
+		stage(next);
+		again = true;
+	}
+
+	/** How long each step took, for the log: when a run feels slow this says where the time went. */
+	private static void noteTime() {
+		if (step != Step.IDLE) timing.append(step).append(' ').append(ticks).append(", ");
+	}
+
+	private static boolean ready() {
+		return totalTicks >= nextAction;
+	}
+
+	private static void acted() {
+		nextAction = Math.max(nextAction, totalTicks) + pace;
+	}
+
+	/** Asks the server to catch up with everything sent so far, and remembers how many clicks that covers. */
+	private static void ask(ClientPlayerEntity p, boolean full) {
+		barrier = ServerSync.barrier(p, full);
+		askedAt = clicksSent;
+	}
+
+	private static int askedAt;
+
+	/** The current question has been answered. Until it is, the HUD counts how long the server is taking. */
+	private static boolean answered(MinecraftClient client) {
+		if (barrier == null) return true;
+		if (barrier.answered()) {
+			truthAt = askedAt;
+			return true;
+		}
+		waitingFor(client, "waiting");
+		return false;
+	}
+
+	/** Waiting on the server: after a few round trips the HUD says so, and after half a minute it gives up and says where things are. */
+	private static void waitingFor(MinecraftClient client, String what) {
+		int patience = ServerSync.patienceTicks();
+		if (stageTicks > patience) {
+			tone = boxIsOut() && stageTicks > patience * 3 ? BoxHud.Tone.DANGER : BoxHud.Tone.WAITING;
+			detail = tr("detail." + what, String.format(Locale.ROOT, "%.1f", stageTicks / 20.0));
+			if (stageTicks == patience + 1) BoxHud.cue(BoxHud.Cue.WARN);
+		}
+		if (stageTicks > GIVE_UP) abort(client, boxIsOut() ? tr("server_silent_box", where()) : tr("server_silent"));
+	}
+
+	/** The box has left its container or your hand and isn't back yet. */
+	private static boolean boxIsOut() {
+		return boxPlaced && !boxSecured;
+	}
+
+	private static String where() {
+		return spot == null ? "?" : spot.toShortString();
+	}
+
+	private static void swing(ClientPlayerEntity p, ActionResult result) {
+		if (result instanceof ActionResult.Success success && success.swingSource() == ActionResult.SwingSource.CLIENT) p.swingHand(Hand.MAIN_HAND);
+	}
+
+	/** Turns to look at a point. The movement packet later this tick takes it to the server, so a click can follow next tick. */
+	private static boolean aim(ClientPlayerEntity p, Vec3d at) {
+		Vec3d d = at.subtract(p.getEyePos());
+		double flat = Math.sqrt(d.x * d.x + d.z * d.z);
+		float yaw = (float) (MathHelper.atan2(d.z, d.x) * 180 / Math.PI) - 90;
+		yaw = p.getYaw() + MathHelper.wrapDegrees(yaw - p.getYaw());
+		float pitch = MathHelper.clamp((float) -(MathHelper.atan2(d.y, flat) * 180 / Math.PI), -90, 90);
+		boolean moved = Math.abs(yaw - p.getYaw()) > 0.01f || Math.abs(pitch - p.getPitch()) > 0.01f;
+		p.setYaw(yaw);
+		p.setPitch(pitch);
+		if (moved) aimTick = totalTicks;
+		return moved || totalTicks <= aimTick;
+	}
+
+	/** The last turn has gone to the server: its movement packet went out in an earlier tick. */
+	private static boolean aimSent() {
+		return totalTicks > aimTick;
+	}
+
+	private static int chooseHotbar(PlayerInventory inv) {
+		int selected = inv.getSelectedSlot();
+		if (inv.getStack(selected).isEmpty()) return selected;
+		for (int i = 0; i < 9; i++) if (inv.getStack(i).isEmpty()) return i;
+		// Full: any slot will do, since it's put back. Not the one with a weapon or tool if that can be helped.
+		for (int i = 0; i < 9; i++) if (!inv.getStack(i).isDamageable()) return i;
+		return selected;
+	}
+
+	private static int firstEmptyMain(PlayerInventory inv) {
+		for (int i = 9; i < PlayerInventory.MAIN_SIZE; i++) if (inv.getStack(i).isEmpty()) return i;
+		return -1;
+	}
+
+	private static int containerSlotCount(ScreenHandler h, PlayerInventory inv) {
+		int count = 0;
+		for (Slot s : h.slots) if (s.inventory != inv) count++;
+		return count;
+	}
+
+	private static int quickMove(MinecraftClient client, ScreenHandler h, Slot slot) {
+		click(client, h, slot.id, 0, SlotActionType.QUICK_MOVE);
+		return 1;
+	}
+
+	/** Moves part of a stack, in whichever way needs fewer clicks. Returns the clicks used. */
+	private static int movePart(MinecraftClient client, ClientPlayerEntity p, ScreenHandler h, Slot source, int amount, boolean intoBox) {
+		PlayerInventory inv = p.getInventory();
+		ItemStack item = source.getStack().copy();
+		int count = item.getCount(), used = 1;
+		click(client, h, source.id, 0, SlotActionType.PICKUP);
+		Slot single = roomFor(h, inv, item, amount, intoBox);
+		if (amount <= count - amount && single != null) {
+			for (int n = 0; n < amount; n++, used++) click(client, h, single.id, 1, SlotActionType.PICKUP);
+		} else {
+			for (int n = 0; n < count - amount; n++, used++) click(client, h, source.id, 1, SlotActionType.PICKUP);
+			for (int guard = 0; !h.getCursorStack().isEmpty() && guard < 36; guard++) {
+				Slot next = roomFor(h, inv, item, 1, intoBox);
+				if (next == null) break;
+				click(client, h, next.id, 0, SlotActionType.PICKUP);
+				used++;
+			}
+		}
+		// Never left on the cursor: back where it came from.
+		if (!h.getCursorStack().isEmpty()) {
+			click(client, h, source.id, 0, SlotActionType.PICKUP);
+			used++;
+		}
+		return used;
+	}
+
+	private static Slot roomFor(ScreenHandler h, PlayerInventory inv, ItemStack item, int amount, boolean intoBox) {
+		Slot empty = null;
+		for (Slot s : h.slots) {
+			if (intoBox ? s.inventory == inv : (s.inventory != inv || s.getIndex() >= PlayerInventory.MAIN_SIZE)) continue;
+			if (!s.canInsert(item)) continue;
+			ItemStack here = s.getStack();
+			if (here.isEmpty()) {
+				if (empty == null || !intoBox && s.getIndex() >= 9 && empty.getIndex() < 9) empty = s;
+			} else if (ItemStack.areItemsAndComponentsEqual(here, item) && here.getCount() + amount <= here.getMaxCount()) {
+				return s;
+			}
+		}
+		return empty;
+	}
+
+	/** Moves one stack between two slots with the cursor, swapping anything in the way into the first slot. */
+	private static void move(MinecraftClient client, ScreenHandler h, int from, int to) {
+		if (from == to || from < 0 || to < 0) return;
+		click(client, h, from, 0, SlotActionType.PICKUP);
+		click(client, h, to, 0, SlotActionType.PICKUP);
+		if (!h.getCursorStack().isEmpty()) click(client, h, from, 0, SlotActionType.PICKUP);
+	}
+
+	/** Every click goes through here: a click on the server's copy is only a guess until a barrier after it is answered. */
+	private static void click(MinecraftClient client, ScreenHandler h, int slot, int button, SlotActionType type) {
+		if (slot < 0) return;
+		clicksSent++;
+		client.interactionManager.clickSlot(h.syncId, slot, button, type, client.player);
+	}
+
+	private static int slotOf(ScreenHandler h, PlayerInventory inv, int index) {
+		for (Slot s : h.slots) if (s.inventory == inv && s.getIndex() == index) return s.id;
+		return -1;
+	}
+
+	private static Map<Item, Integer> inventoryCounts(PlayerInventory inv) {
+		Map<Item, Integer> counts = new LinkedHashMap<>();
+		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) {
+			ItemStack s = inv.getStack(i);
+			if (!s.isEmpty()) counts.merge(s.getItem(), s.getCount(), Integer::sum);
+		}
+		return counts;
+	}
+
+	private static String tr(String key, Object... args) {
+		return Text.translatable("hoardeye.grab." + key, args).getString();
+	}
+
+	// ---- What the HUD shows ----
+
+	static String hudTitle() {
+		String key = step == Step.TRANSFER && phase != null ? "step." + phase.name().toLowerCase(Locale.ROOT) : "step." + step.name().toLowerCase(Locale.ROOT);
+		String text = tr(key);
+		return runTotal > 1 ? runNumber + "/" + runTotal + "  " + text : text;
+	}
+
+	/** The box was confirmed open a moment ago and nothing else needs saying: say that, so you see it happen. */
+	private static boolean justReady() {
+		return detail.isEmpty() && tone == BoxHud.Tone.WORKING && totalTicks - readyTick < 30 && (step == Step.TRANSFER || step == Step.CLOSE);
+	}
+
+	static String hudDetail() {
+		return justReady() ? tr("detail.ready") : detail;
+	}
+
+	static BoxHud.Tone hudTone() {
+		return justReady() ? BoxHud.Tone.READY : tone;
+	}
+
+	/** While the box is out: how long it has been on the ground, or lying there as a drop. */
+	static String hudExposure() {
+		if (!boxPlaced || boxSecured || boxOutTick < 0) return null;
+		String seconds = String.format(Locale.ROOT, "%.1f", (totalTicks - boxOutTick) / 20.0);
+		return tr(boxBroken ? "exposure.dropped" : "exposure.placed", seconds);
+	}
+
+	static String hudHint() {
+		return stopRequested ? tr("stopping") : tr("stop_hint");
+	}
+
+	/** How far through the moves it is, or -1 when it isn't doing moves. */
+	static float hudProgress() {
+		if (step != Step.TRANSFER || phase == null) return -1;
+		return switch (phase) {
+			case TAKE -> left.length == 0 ? 0 : (float) nextWant / left.length;
+			case STORE -> storeLeft == null || storeLeft.length == 0 ? 0 : (float) nextStore / storeLeft.length;
+			case BUNDLES -> bundleLeft == null || bundleLeft.length == 0 ? 0 : (float) nextBundle / bundleLeft.length;
+			default -> -1;
+		};
 	}
 }

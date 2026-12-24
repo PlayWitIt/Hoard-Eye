@@ -197,15 +197,19 @@ public class HoardEyeClient implements ClientModInitializer {
 		ClientTickEvents.END_CLIENT_TICK.register(c -> {
 			while (pickBoxKey.wasPressed()) BoxGrab.requestStop();
 		});
-		ClientTickEvents.END_CLIENT_TICK.register(BoxGrab::tick);
+		// At the start of the tick, as the game handles your own clicks: this frame's packets are in, and the movement
+		// packet that carries the bot's aim goes out after its clicks, as it would after yours.
+		ClientTickEvents.START_CLIENT_TICK.register(BoxGrab::tick);
 		ItemTooltipCallback.EVENT.register((stack, context, type, lines) -> {
 			MinecraftClient client = MinecraftClient.getInstance();
 			if (!ModConfig.INSTANCE.enabled || !ModConfig.INSTANCE.boxPicker || !BoxGrab.isBox(stack)) return;
 			if (!(client.currentScreen instanceof HandledScreen<?>) || client.currentScreen instanceof CreativeInventoryScreen) return;
 			lines.add(Text.translatable("hoardeye.picker.tooltip", pickBoxKey.getBoundKeyLocalizedText()).formatted(Formatting.AQUA));
 		});
-		HudElementRegistry.attachElementAfter(VanillaHudElements.CHAT, Identifier.of(MOD_ID, "box_grab"), BoxGrab::renderHud);
+		HudElementRegistry.attachElementAfter(VanillaHudElements.CHAT, Identifier.of(MOD_ID, "box_grab"), BoxHud::render);
 
+		// Back in after a dropped connection: if a box was out when it dropped, say where.
+		ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> client.execute(() -> BoxGrab.onJoin(client)));
 		// Disconnect fires on the network thread; do the work on the game thread.
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(() -> {
 			pendingOpen = null;
@@ -276,18 +280,20 @@ public class HoardEyeClient implements ClientModInitializer {
 		ScreenEvents.remove(screen).register(closed -> {
 			if (BoxPicker.isOpenOn(closed)) BoxPicker.close();
 		});
+		// While the box bot works in a screen, your clicks and keys stay out of it: a click of yours would leave things on
+		// the cursor, and shutting a screen on a full cursor drops what doesn't fit. G (or Esc) stops it safely instead.
 		ScreenMouseEvents.allowMouseClick(screen).register((s, click) -> {
-			if (BoxPicker.isOpenOn(s)) return false;
+			if (BoxGrab.running() || BoxPicker.isOpenOn(s)) return false;
 			// Ahead of the screen itself, so middle-click always means this over a box.
 			if (click.button() == GLFW.GLFW_MOUSE_BUTTON_MIDDLE || pickBoxKey.matchesMouse(click)) return !BoxPicker.tryOpen(handled, false);
 			return true;
 		});
 		ScreenMouseEvents.allowMouseRelease(screen).register((s, click) -> {
-			return !BoxPicker.isOpenOn(s);
+			return !BoxGrab.running() && !BoxPicker.isOpenOn(s);
 		});
-		ScreenMouseEvents.allowMouseDrag(screen).register((s, click, dx, dy) -> !BoxPicker.isOpenOn(s));
+		ScreenMouseEvents.allowMouseDrag(screen).register((s, click, dx, dy) -> !BoxGrab.running() && !BoxPicker.isOpenOn(s));
 		ScreenMouseEvents.allowMouseScroll(screen).register((s, x, y, horizontal, vertical) -> {
-			return !BoxPicker.isOpenOn(s);
+			return !BoxGrab.running() && !BoxPicker.isOpenOn(s);
 		});
 		ScreenKeyboardEvents.allowKeyPress(screen).register((s, key) -> {
 			if (BoxPicker.isOpenOn(s)) return false;
@@ -295,8 +301,8 @@ public class HoardEyeClient implements ClientModInitializer {
 				BoxGrab.grabOpenBox(client);
 				return false;
 			}
-			if (pickBoxKey.matchesKey(key) && BoxGrab.running()) {
-				BoxGrab.requestStop();
+			if (BoxGrab.running()) {
+				if (pickBoxKey.matchesKey(key) || key.key() == GLFW.GLFW_KEY_ESCAPE) BoxGrab.requestStop();
 				return false;
 			}
 			return !pickBoxKey.matchesKey(key) || !BoxPicker.tryOpen(handled, true);

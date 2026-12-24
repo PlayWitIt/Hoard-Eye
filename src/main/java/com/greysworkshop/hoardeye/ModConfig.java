@@ -79,8 +79,13 @@ public final class ModConfig {
 	public boolean boxPicker = true;
 	/** How fast the box picker works, as a percentage of the fastest a person could do it by hand. */
 	public int boxPickerSpeed = 200;
-	/** Send place, open, take and break in one go instead of step by step. Ignores the speed. */
+	/**
+	 * No pause between the box picker's moves: each step goes the moment the server has confirmed the one before.
+	 * Ignores the speed. It never skips a confirmation (it used to send everything at once without waiting).
+	 */
 	public boolean boxPickerInstant = false;
+	/** Quiet note-block sounds while the box picker runs: box out, open and ready, back with you, done, and trouble. */
+	public boolean boxPickerSounds = true;
 	/** Don't take a box out with somebody within 8 blocks, or while being hurt. */
 	public boolean boxPickerGuard = true;
 	/** Show what's about to happen and ask, before the box manager does anything. */

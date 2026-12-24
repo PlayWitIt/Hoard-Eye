@@ -1221,8 +1221,8 @@ public final class BoxPicker {
 		}
 		Text problem = problem();
 		List<BoxGrab.Request> plan = buildRequests();
+		// Even Instant waits for the server at every step, so there's always a real estimate to show.
 		String time = problem != null ? font.trimToWidth(problem.getString(), textW)
-				: ModConfig.INSTANCE.boxPickerInstant && plan.stream().allMatch(r -> !r.loose() && r.deposits().isEmpty() && !r.tidy()) ? tr("eta_instant")
 				: tr("eta", String.format(Locale.ROOT, "%.1f", BoxGrab.estimateTicks(client.player, plan) / 20.0));
 		context.drawTextWithShadow(font, time, x + 10, footY, problem != null ? BAD : GOOD);
 		context.drawTextWithShadow(font, font.trimToWidth(tr("confirm_keys"), textW), x + 10, footY + 11, MUTED);

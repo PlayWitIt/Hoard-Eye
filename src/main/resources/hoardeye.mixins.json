@@ -3,15 +3,19 @@
 	"package": "com.greysworkshop.hoardeye.mixin",
 	"compatibilityLevel": "JAVA_21",
 	"client": [
+		"ClientCommonNetworkHandlerMixin",
 		"ClientPlayNetworkHandlerMixin",
+		"ClientWorldAccessor",
 		"ClientWorldMixin",
 		"HandledScreenAccessor",
 		"HandledScreenTooltipMixin",
 		"InteractionManagerAccessor",
 		"InteractionManagerMixin",
 		"ItemStackMixin",
+		"KeyboardInputMixin",
 		"KeyboardMixin",
 		"MinecraftClientInvoker",
+		"MinecraftClientMixin",
 		"MouseMixin"
 	],
 	"injectors": {

@@ -77,6 +77,8 @@ public final class SelfTestGrab {
 	/** In a local world: how many server ticks the box really stood as a block, seen from the server itself. */
 	private static volatile int serverBlockTicks;
 	private static volatile boolean refusePlacing;
+	/** Self-test: the server refuses this many right-clicks on a placed shulker box, as an anti-cheat might. */
+	private static volatile int refuseOpens, refusedOpens;
 	private static final MinecraftClient mc = MinecraftClient.getInstance();
 
 	private SelfTestGrab() {}
@@ -456,8 +458,12 @@ public final class SelfTestGrab {
 		then("note spot", () -> usedSpot = BoxGrab.spot());
 		waitFor("the bot to finish", 1200, () -> !BoxGrab.running());
 		pause(5);
-		then("log", () -> log("took " + BoxGrab.lastTicks + " ticks, box out " + BoxGrab.lastBoxOutTicks + ", on the ground " + BoxGrab.lastGroundTicks
-				+ (BoxGrab.lastBurst ? " (burst)" : " (steps)") + ", block stood " + serverBlockTicks + " server ticks: " + BoxGrab.lastMessage));
+		then("log", () -> {
+			// Where it really set the box down: right after Enter it hasn't chosen yet.
+			if (BoxGrab.spot() != null) usedSpot = BoxGrab.spot();
+			log("took " + BoxGrab.lastTicks + " ticks, box out " + BoxGrab.lastBoxOutTicks + ", on the ground " + BoxGrab.lastGroundTicks
+					+ ", block stood " + serverBlockTicks + " server ticks: " + BoxGrab.lastMessage);
+		});
 	}
 
 	private static void shot(String name) {
@@ -517,6 +523,13 @@ public final class SelfTestGrab {
 			// A real refusal from the server's side, as a protection plugin would give.
 			net.fabricmc.fabric.api.event.player.UseBlockCallback.EVENT.register((player, world, hand, hit) ->
 					!world.isClient() && refusePlacing && !(world.getBlockState(hit.getBlockPos()).getBlock() instanceof net.minecraft.block.ChestBlock) ? net.minecraft.util.ActionResult.FAIL : net.minecraft.util.ActionResult.PASS);
+			// The box itself refusing to open, a set number of times.
+			net.fabricmc.fabric.api.event.player.UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+				if (world.isClient() || refuseOpens <= 0 || !(world.getBlockState(hit.getBlockPos()).getBlock() instanceof ShulkerBoxBlock)) return net.minecraft.util.ActionResult.PASS;
+				refuseOpens--;
+				refusedOpens++;
+				return net.minecraft.util.ActionResult.FAIL;
+			});
 		});
 		pause(60);
 
@@ -631,10 +644,10 @@ public final class SelfTestGrab {
 		pressEnterAndWait();
 		then("B results", () -> {
 			check("B: success: " + BoxGrab.lastMessage, BoxGrab.lastOk);
-			check("B: fast with a good pickaxe (" + BoxGrab.lastBoxOutTicks + " ticks out of the chest)", BoxGrab.lastBoxOutTicks < (remote ? 45 : 24));
-			check("B: went in one burst", BoxGrab.lastBurst);
-			if (!remote) check("B: the box stood as a block for at most 1 server tick (" + serverBlockTicks + ")", serverBlockTicks <= 1);
-			check("B: on the ground barely longer than the server's pickup delay (" + BoxGrab.lastGroundTicks + ")", BoxGrab.lastGroundTicks <= (remote ? 35 : 20));
+			// Instant no longer skips confirmations: every step waits for one answer, each only as long as the server takes.
+			check("B: fast with a good pickaxe (" + BoxGrab.lastBoxOutTicks + " ticks out of the chest)", BoxGrab.lastBoxOutTicks < (remote ? 80 : 45));
+			if (!remote) check("B: the box stood as a block only for its confirmed steps (" + serverBlockTicks + " server ticks)", serverBlockTicks <= 14);
+			check("B: on the ground barely longer than the break and the server's pickup delay (" + BoxGrab.lastGroundTicks + ")", BoxGrab.lastGroundTicks <= (remote ? 60 : 32));
 			PlayerInventory inv = mc.player.getInventory();
 			boolean same = true;
 			for (int i = 0; i < 9; i++) same &= ItemStack.areEqual(inv.getStack(i), savedHotbar.get(i));
@@ -652,7 +665,7 @@ public final class SelfTestGrab {
 		pause(1);
 		pressEnterAndWait();
 		then("B2 results", () -> {
-			check("B2: a second pick from the same open chest: " + BoxGrab.lastMessage, BoxGrab.lastOk && BoxGrab.lastBurst);
+			check("B2: a second pick from the same open chest: " + BoxGrab.lastMessage, BoxGrab.lastOk);
 			check("B2: got the pearls", count(Items.ENDER_PEARL) == 16);
 			check("B2: box in slot 13", mc.player.currentScreenHandler.slots.get(13).getStack().isOf(Items.RED_SHULKER_BOX));
 		});
@@ -704,7 +717,7 @@ public final class SelfTestGrab {
 		}
 		pressEnterAndWait();
 		then("C2 results", () -> {
-			check("C2: a long pick in a burst: " + BoxGrab.lastMessage, BoxGrab.lastOk && BoxGrab.lastBurst);
+			check("C2: a long pick with no pauses: " + BoxGrab.lastMessage, BoxGrab.lastOk);
 			check("C2: exact amounts (" + count(Items.GOLDEN_APPLE) + "," + count(Items.FIREWORK_ROCKET) + ")", count(Items.GOLDEN_APPLE) == 30 && count(Items.FIREWORK_ROCKET) == 30);
 			ItemStack box = mc.player.currentScreenHandler.slots.get(5).getStack();
 			DefaultedList<ItemStack> c = contentsOf(box);
@@ -925,7 +938,8 @@ public final class SelfTestGrab {
 		waitFor("bot to stop", 300, () -> !BoxGrab.running());
 		then("L", () -> check("L: reports the box gone: " + BoxGrab.lastMessage, !BoxGrab.lastOk && BoxGrab.lastMessage.contains("gone")));
 
-		// N: the server refuses the placement outright, after the burst has gone: nothing lost, and step by step from then on.
+		// N: the server refuses the placement outright (a protection plugin, say). The client shows its own guess of the box
+		// at first; the acknowledgement puts that right, so every spot is seen to be refused, and the box goes back unopened.
 		if (remote) log("N: skipped on a real server");
 		else {
 			reset();
@@ -943,20 +957,18 @@ public final class SelfTestGrab {
 			pressEnterAndWait();
 			then("N", () -> {
 				refusePlacing = false;
-				check("N: says so: " + BoxGrab.lastMessage, !BoxGrab.lastOk && BoxGrab.lastMessage.contains("step by step"));
-				check("N: nothing guessed stays in the inventory", count(Items.TOTEM_OF_UNDYING) == 0);
+				check("N: says it couldn't set it down: " + BoxGrab.lastMessage, !BoxGrab.lastOk && BoxGrab.lastMessage.contains("set down"));
+				check("N: nothing guessed stays in the inventory", count(Items.TOTEM_OF_UNDYING) == 0 && count(Items.RED_SHULKER_BOX) == 0);
 				check("N: the box is back in the chest with everything in it", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX)
 						&& contentsOf(mc.player.currentScreenHandler.slots.get(5).getStack()).get(0).isOf(Items.TOTEM_OF_UNDYING));
-				check("N: no more bursts on this server", !BoxGrab.testBurstWorks());
 			});
-			// Same again: now it goes step by step and works.
+			// Same again once the server allows it: it works.
 			openPickerOn(5);
 			clickCell(0, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
 			pause(1);
 			pressEnterAndWait();
 			then("N2", () -> {
-				check("N: the retry went step by step: " + BoxGrab.lastMessage, BoxGrab.lastOk && !BoxGrab.lastBurst && count(Items.TOTEM_OF_UNDYING) == 1);
-				BoxGrab.testAllowBurst();
+				check("N: works once the server allows it: " + BoxGrab.lastMessage, BoxGrab.lastOk && count(Items.TOTEM_OF_UNDYING) == 1);
 				ModConfig.INSTANCE.boxPickerInstant = false;
 			});
 		}
@@ -983,7 +995,7 @@ public final class SelfTestGrab {
 			then("O", () -> {
 				timed[which] = BoxGrab.lastTicks;
 				log("O: speed " + speeds[which] + "% took " + BoxGrab.lastTicks + " ticks, box out " + BoxGrab.lastBoxOutTicks);
-				check("O: right at speed " + speeds[which] + "%: " + BoxGrab.lastMessage, BoxGrab.lastOk && !BoxGrab.lastBurst
+				check("O: right at speed " + speeds[which] + "%: " + BoxGrab.lastMessage, BoxGrab.lastOk
 						&& count(Items.TOTEM_OF_UNDYING) == 1 && count(Items.ENDER_PEARL) == 16 && count(Items.FIREWORK_ROCKET) == 64);
 				check("O: box back at speed " + speeds[which] + "%", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
 			});
@@ -1322,7 +1334,7 @@ public final class SelfTestGrab {
 		clickCell(0, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
 		pause(1);
 		then("enter", () -> key(GLFW.GLFW_KEY_ENTER));
-		waitFor("box out", 200, () -> BoxGrab.step() == BoxGrab.Step.OPEN || BoxGrab.step() == BoxGrab.Step.TAKE || BoxGrab.step() == BoxGrab.Step.CHECK);
+		waitFor("box out", 200, () -> BoxGrab.step() == BoxGrab.Step.OPEN || BoxGrab.step() == BoxGrab.Step.TRANSFER);
 		then("stop", () -> BoxGrab.requestStop());
 		waitFor("bot to stop", 400, () -> !BoxGrab.running());
 		pause(5);
@@ -2008,6 +2020,65 @@ public final class SelfTestGrab {
 			});
 			pause(5);
 			then("AG3", () -> check("AG: and it's back in the inventory on closing (" + mc.player.getInventory().count(Items.DIAMOND) + ")", mc.player.getInventory().count(Items.DIAMOND) == 5));
+		}
+
+		// AS: the box won't open the first two times (an anti-cheat dropping a right-click straight after a placement, say).
+		// Each refusal is acknowledged with no screen, so it's seen at once and tried again, not after a fixed wait.
+		if (remote) log("AS: skipped on a real server");
+		else {
+			reset();
+			boxInChest(5);
+			pick();
+			openChest();
+			openPickerOn(5);
+			clickCell(9, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+			pause(1);
+			then("AS refuse", () -> {
+				refuseOpens = 2;
+				refusedOpens = 0;
+			});
+			pressEnterAndWait();
+			then("AS", () -> {
+				check("AS: opened in the end: " + BoxGrab.lastMessage, BoxGrab.lastOk && count(Items.ENDER_PEARL) == 16);
+				check("AS: both refusals came and were tried past (" + refusedOpens + " refused)", refusedOpens == 2 && refuseOpens == 0);
+				check("AS: tried again at once, not after a fixed wait (" + BoxGrab.lastTicks + " ticks for all of it)", BoxGrab.lastTicks < 100);
+				check("AS: the box is back in its slot", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
+			});
+			checkWorldClean("AS");
+		}
+
+		// AT: someone else breaks the box while it's open and items are coming out. It sees the block go, picks the drop up
+		// and puts it back where it was: nothing is lost and nothing is left on the ground.
+		if (remote) log("AT: skipped on a real server");
+		else {
+			reset();
+			boxInChest(5);
+			pick();
+			then("AT slow", () -> ModConfig.INSTANCE.boxPickerSpeed = 50);
+			openChest();
+			openPickerOn(5);
+			hit("ALL");
+			then("AT enter", () -> key(GLFW.GLFW_KEY_ENTER));
+			waitFor("AT moving items", 200, () -> BoxGrab.step() == BoxGrab.Step.TRANSFER);
+			pause(4);
+			then("AT break it", () -> {
+				usedSpot = BoxGrab.spot();
+				cmd("setblock " + usedSpot.getX() + " " + usedSpot.getY() + " " + usedSpot.getZ() + " air destroy");
+			});
+			waitFor("AT the bot to finish", 600, () -> !BoxGrab.running());
+			pause(5);
+			then("AT", () -> {
+				ModConfig.INSTANCE.boxPickerSpeed = 200;
+				check("AT: says someone else broke it: " + BoxGrab.lastMessage, BoxGrab.lastMessage.contains("Someone else broke"));
+				ItemStack box = mc.player.currentScreenHandler.slots.get(5).getStack();
+				check("AT: the box is back in its own slot", box.isOf(Items.RED_SHULKER_BOX) && count(Items.RED_SHULKER_BOX) == 0);
+				check("AT: nothing left on the ground (" + groundItems() + ")", groundItems() == 0);
+				int[] kit = {count(Items.TOTEM_OF_UNDYING), count(Items.ENDER_PEARL), count(Items.GOLDEN_APPLE), count(Items.NETHERITE_SWORD), count(Items.FIREWORK_ROCKET)};
+				Item[] kinds = {Items.TOTEM_OF_UNDYING, Items.ENDER_PEARL, Items.GOLDEN_APPLE, Items.NETHERITE_SWORD, Items.FIREWORK_ROCKET};
+				for (ItemStack s : contentsOf(box)) for (int k = 0; k < kinds.length; k++) if (s.isOf(kinds[k])) kit[k] += s.getCount();
+				check("AT: every item is on you or in the box (" + java.util.Arrays.toString(kit) + ")", java.util.Arrays.equals(kit, new int[]{2, 16, 64, 1, 64}));
+			});
+			checkWorldClean("AT");
 		}
 
 		// M: switched off in settings.
