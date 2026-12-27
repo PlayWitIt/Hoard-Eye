@@ -66,7 +66,10 @@ public final class SelfTestGrab {
 	/** Self-test: a server as fussy as a real one about opening an ender chest. */
 	private static volatile boolean strictEnder;
 	private static volatile int refuseNext, refusedHolding, refusedAim, refusedCount, openedStrict;
-	private static boolean started, stopping;
+	/** -PgrabFloor=slab: every test on a floor of bottom slabs. */
+	private static final boolean SLABS = "slab".equals(System.getProperty("hoardeye.grabtest.floor"));
+	private static int steady;
+	private static boolean started, stopping, skipping;
 	private static int waited, passed, failed, sleep;
 	private static BlockPos origin, chest;
 	private static boolean remote;
@@ -77,6 +80,8 @@ public final class SelfTestGrab {
 	/** In a local world: how many server ticks the box really stood as a block, seen from the server itself. */
 	private static volatile int serverBlockTicks;
 	private static volatile boolean refusePlacing;
+	/** Self-test: where the server puts the box when it drops, once. */
+	private static volatile Vec3d throwDrop;
 	/** Self-test: the server refuses this many right-clicks on a placed shulker box, as an anti-cheat might. */
 	private static volatile int refuseOpens, refusedOpens;
 	private static final MinecraftClient mc = MinecraftClient.getInstance();
@@ -142,16 +147,27 @@ public final class SelfTestGrab {
 
 	// ---- Script helpers ----
 
+	/** What follows is a test of its own, up to the next one. -PgrabOnly=AK,AE runs just those. */
+	private static void part(String name) {
+		String only = System.getProperty("hoardeye.grabtest.only", "");
+		skipping = !only.isEmpty() && !List.of(only.split(",")).contains(name);
+		if (!skipping) steps.add(new Step("test " + name, () -> true, 0, () -> log("TEST " + name)));
+	}
+
+	private static void add(Step step) {
+		if (!skipping) steps.add(step);
+	}
+
 	private static void then(String label, Runnable action) {
-		steps.add(new Step(label, () -> true, 0, action));
+		add(new Step(label, () -> true, 0, action));
 	}
 
 	private static void waitFor(String label, int timeout, BooleanSupplier ready) {
-		steps.add(new Step(label, ready, timeout, () -> {}));
+		add(new Step(label, ready, timeout, () -> {}));
 	}
 
 	private static void pause(int ticks) {
-		steps.add(new Step("pause", () -> true, 0, () -> sleep = ticks));
+		add(new Step("pause", () -> true, 0, () -> sleep = ticks));
 	}
 
 	private static void cmd(String command) {
@@ -166,6 +182,10 @@ public final class SelfTestGrab {
 		}
 	}
 
+	private static Vec3d standing() {
+		return Vec3d.ofBottomCenter(origin).add(0, SLABS ? -0.5 : 0, 0);
+	}
+
 	/** A clean floor, a chest to the side, an empty player in Survival. */
 	private static void reset() {
 		then("close", () -> {
@@ -177,7 +197,8 @@ public final class SelfTestGrab {
 		// Let the server see the close first, or /clear reports to a screen the client has already left.
 		pause(5);
 		then("reset", () -> {
-			if (origin == null) origin = mc.player.getBlockPos();
+			// On a slab you're in the slab's own block, half way up: the block above is the one your chests stand in.
+			if (origin == null) origin = SLABS ? mc.player.getBlockPos().up() : mc.player.getBlockPos();
 			chest = origin.add(2, 0, 0);
 			int x = origin.getX(), y = origin.getY(), z = origin.getZ();
 			cmd("gamemode survival");
@@ -189,13 +210,18 @@ public final class SelfTestGrab {
 			for (int i = 0; i < 27; i++) cmd("item replace entity @s enderchest." + i + " with air");
 			cmd("fill " + (x - 6) + " " + y + " " + (z - 6) + " " + (x + 6) + " " + (y + 3) + " " + (z + 6) + " air");
 			cmd("fill " + (x - 6) + " " + (y - 1) + " " + (z - 6) + " " + (x + 6) + " " + (y - 1) + " " + (z + 6) + " stone");
-			cmd("tp @s " + (x + 0.5) + " " + y + " " + (z + 0.5) + " 30 10");
+			if (SLABS) {
+				// A base floored with nothing but bottom slabs, with air under them: you stand half a block lower than your chests.
+				cmd("fill " + (x - 6) + " " + (y - 1) + " " + (z - 6) + " " + (x + 6) + " " + (y - 1) + " " + (z + 6) + " smooth_stone_slab[type=bottom]");
+				cmd("fill " + (x - 6) + " " + (y - 2) + " " + (z - 6) + " " + (x + 6) + " " + (y - 2) + " " + (z + 6) + " air");
+			}
+			cmd("tp @s " + (x + 0.5) + " " + (SLABS ? y - 0.5 : y) + " " + (z + 0.5) + " 30 10");
 			cmd("setblock " + chest.getX() + " " + chest.getY() + " " + chest.getZ() + " chest");
 		});
 		waitFor("clean start", 100, () -> mc.world.getBlockState(chest).getBlock() == net.minecraft.block.Blocks.CHEST
-				&& mc.player.getInventory().isEmpty() && mc.player.squaredDistanceTo(Vec3d.ofBottomCenter(origin)) < 0.1);
+				&& mc.player.getInventory().isEmpty() && mc.player.squaredDistanceTo(standing()) < 0.1);
 		then("state", () -> {
-			if (!mc.player.getInventory().isEmpty() || mc.player.squaredDistanceTo(Vec3d.ofBottomCenter(origin)) >= 0.1) {
+			if (!mc.player.getInventory().isEmpty() || mc.player.squaredDistanceTo(standing()) >= 0.1) {
 				log("not clean: origin " + origin + " player " + mc.player.getEntityPos() + " inv empty " + mc.player.getInventory().isEmpty() + " screen " + mc.currentScreen + " handler " + mc.player.currentScreenHandler);
 				for (int i = 0; i < mc.player.getInventory().size(); i++) if (!mc.player.getInventory().getStack(i).isEmpty()) log(" slot " + i + " " + mc.player.getInventory().getStack(i));
 			}
@@ -248,6 +274,25 @@ public final class SelfTestGrab {
 	private static Vec3d lookOf(float yaw, float pitch) {
 		double y = Math.toRadians(yaw), x = Math.toRadians(pitch);
 		return new Vec3d(-Math.sin(y) * Math.cos(x), -Math.sin(x), Math.cos(y) * Math.cos(x));
+	}
+
+	private static void at(int[] pixel) {
+		mouseTo(pixel[0], pixel[1]);
+	}
+
+	/** Takes the pearls from the box in slot 5: it has to be set down where it's allowed, and get back. */
+	private static void placeRun(String name) {
+		openChest();
+		openPickerOn(5);
+		clickCell(9, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+		pause(1);
+		pressEnterAndWait();
+		then(name, () -> {
+			BoxGrab.testOnlySpots = null;
+			check(name + ": set down and brought back, at " + BoxGrab.spot() + ": " + BoxGrab.lastMessage, BoxGrab.lastOk && count(Items.ENDER_PEARL) == 16);
+			check(name + ": the box is back", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
+		});
+		checkWorldClean(name);
 	}
 
 	/** Press here, move there a frame or two, let go: through the game's real mouse handler. */
@@ -349,6 +394,7 @@ public final class SelfTestGrab {
 		hoverSlot(slotId);
 		then("middle-click", () -> clickButton(GLFW.GLFW_MOUSE_BUTTON_MIDDLE, 0));
 		waitFor("picker open", 20, BoxPicker::isOpen);
+		drawn();
 		then("why not", () -> {
 			if (!BoxPicker.isOpen()) log("picker shut: screen " + mc.currentScreen + ", cursor " + mc.player.currentScreenHandler.getCursorStack() + ", slot "
 					+ (slotId < mc.player.currentScreenHandler.slots.size() ? mc.player.currentScreenHandler.slots.get(slotId).getStack() : null) + ", running " + BoxGrab.running());
@@ -356,20 +402,22 @@ public final class SelfTestGrab {
 		pause(2);
 	}
 
+	private static int frameMark;
+
+	private static void drawn() {
+		then("frame", () -> frameMark = BoxPicker.testFrames);
+		add(new Step("a frame", () -> !BoxPicker.isOpen() || BoxPicker.testFrames >= frameMark + 2, 200, () -> {}));
+	}
+
 	private static void hit(String name, int button, int modifiers) {
-		// Some live behind More: open it, press, and shut it again so what comes next sees the grids.
-		then("more for " + name, () -> BoxPicker.testSetMore(BoxPicker.testBehindMore(name)));
-		pause(2);
+		// Drawn at least once since the last change, however slowly this machine draws.
+		drawn();
 		then("button " + name, () -> {
 			int[] at = BoxPicker.testButton(name);
 			mouseTo(at[0], at[1]);
 			clickButton(button, modifiers);
 		});
 		pause(2);
-		if (!name.equals("SEARCH") && !name.equals("SAVE")) {
-			then("more off", () -> BoxPicker.testSetMore(false));
-			pause(1);
-		}
 	}
 
 	private static void hit(String name) {
@@ -452,9 +500,11 @@ public final class SelfTestGrab {
 	private static void pressEnterAndWait() {
 		then("enter", () -> {
 			serverBlockTicks = 0;
+			BoxGrab.lastMessage = "";
+			String before = BoxPicker.isOpen() ? BoxPicker.testGoLabel() + ", problem: " + BoxPicker.testProblem().orElse("none") : "picker shut";
 			key(GLFW.GLFW_KEY_ENTER);
+			check("the bot started (" + before + ")", BoxGrab.running() || !BoxGrab.lastMessage.isEmpty());
 		});
-		then("started", () -> check("the bot started", BoxGrab.running() || !BoxGrab.lastMessage.isEmpty()));
 		then("note spot", () -> usedSpot = BoxGrab.spot());
 		waitFor("the bot to finish", 1200, () -> !BoxGrab.running());
 		pause(5);
@@ -494,6 +544,12 @@ public final class SelfTestGrab {
 		return list;
 	}
 
+	private static void fits(String key, int lines) {
+		net.minecraft.text.Text text = net.minecraft.text.Text.translatable(key);
+		int needs = mc.textRenderer.wrapLines(text, BoxPicker.testTextWidth()).size();
+		check("picker text '" + key + "' fits (" + needs + " of " + lines + " lines)", !text.getString().equals(key) && needs <= lines);
+	}
+
 	private static void checkWorldClean(String where) {
 		then("world clean", () -> {
 			check(where + ": no box left in the world", usedSpot == null || !(mc.world.getBlockState(usedSpot).getBlock() instanceof ShulkerBoxBlock));
@@ -509,15 +565,32 @@ public final class SelfTestGrab {
 		// The desktop's own pointer events would overwrite where the test puts the mouse, and spin the camera.
 		then("no desktop pointer", () -> {
 			GLFW.glfwSetCursorPosCallback(mc.getWindow().getHandle(), null);
+			// Between runs the game mustn't stop because someone's using another window. (BH leaves it on, for the bot to deal with.)
+			mc.options.pauseOnLostFocus = false;
+			// More frames than ticks is all that's needed; the rest of the machine is the server's.
+			mc.options.getMaxFps().setValue(30);
 			// Everything but AK presses Enter once to start.
-			ModConfig.INSTANCE.boxPickerConfirm = false;
+			ModConfig.INSTANCE.boxPickerAskFirst = false;
 		});
+		// Just started, the game manages a frame or two a second, and every answer from the server waits for a frame: how
+		// long a run takes would say nothing about the bot. Until it has kept pace with the ticks for three seconds.
+		steps.add(new Step("a steady frame rate", () -> {
+			steady = mc.getCurrentFps() >= 20 ? steady + 1 : 0;
+			return steady >= 60;
+		}, 3600, () -> log("steady at " + mc.getCurrentFps() + " frames a second")));
 		then("server watch", () -> {
 			if (remote) return;
 			net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_WORLD_TICK.register(world -> {
 				BlockPos at = BoxGrab.spot();
 				if (at != null && BoxGrab.running() && world.getBlockState(at).getBlock() instanceof ShulkerBoxBlock) {
 					serverBlockTicks++;
+				}
+				// The dropped box, the moment there is one, to where the test wants it.
+				Vec3d to = throwDrop;
+				if (to != null) for (ItemEntity e : world.getEntitiesByClass(ItemEntity.class, new Box(origin).expand(8), x -> BoxGrab.isBox(x.getStack()))) {
+					e.setVelocity(Vec3d.ZERO);
+					e.setPosition(to.x, to.y, to.z);
+					throwDrop = null;
 				}
 			});
 			// A real refusal from the server's side, as a protection plugin would give.
@@ -548,6 +621,7 @@ public final class SelfTestGrab {
 			}
 		});
 
+		part("A");
 		// A: the main path, no tool, real input for every way of picking. By hand it takes 3s, proving the break isn't cancelled.
 		reset();
 		boxInChest(5);
@@ -620,6 +694,7 @@ public final class SelfTestGrab {
 			check("A: the sword kept its enchantment", sword.hasEnchantments());
 		});
 
+		part("B");
 		// B: instant: full hotbar, pickaxe in the main inventory: fast, and everything goes back where it was.
 		reset();
 		then("instant on", () -> ModConfig.INSTANCE.boxPickerInstant = true);
@@ -726,6 +801,7 @@ public final class SelfTestGrab {
 		checkWorldClean("C2");
 		then("instant off", () -> ModConfig.INSTANCE.boxPickerInstant = false);
 
+		part("D");
 		// D: a box in your own inventory, from the inventory screen.
 		reset();
 		then("give", () -> {
@@ -763,6 +839,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("D");
 
+		part("E");
 		// E: no room: refused before anything happens.
 		reset();
 		boxInChest(5);
@@ -783,6 +860,7 @@ public final class SelfTestGrab {
 		});
 		shot("5_no_room");
 
+		part("F");
 		// F: nowhere to set it down.
 		reset();
 		boxInChest(5);
@@ -806,11 +884,13 @@ public final class SelfTestGrab {
 		pause(3);
 		then("F", () -> {
 			check("F: no spot is refused: " + BoxPicker.testProblem().orElse("(none)"), !BoxPicker.testHasSpot() && BoxPicker.testProblem().isPresent());
+			log("F: slowest look for a spot: " + BoxPicker.slowestCheck + " ms");
 			key(GLFW.GLFW_KEY_ENTER);
 			check("F: Enter does nothing", !BoxGrab.running());
 		});
 		shot("6_no_spot");
 
+		part("G");
 		// G: the box is taken from the chest while the picker is open.
 		reset();
 		boxInChest(5);
@@ -823,6 +903,7 @@ public final class SelfTestGrab {
 			check("G: chest stays open, bot idle", mc.currentScreen instanceof GenericContainerScreen && !BoxGrab.running());
 		});
 
+		part("H");
 		// H: crouching with something in the offhand, which would stop a box opening.
 		reset();
 		boxInChest(5);
@@ -843,6 +924,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("H");
 
+		part("I");
 		// I: Escape leaves the picker only; the chest stays open. Then shift-click and drag-painting.
 		reset();
 		boxInChest(5);
@@ -885,6 +967,7 @@ public final class SelfTestGrab {
 			check("I: Cancel closes it and nothing moved", !BoxPicker.isOpen() && mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
 		});
 
+		part("J");
 		// J: the box can't be set down after all: it goes straight back.
 		reset();
 		boxInChest(5);
@@ -903,6 +986,7 @@ public final class SelfTestGrab {
 					&& contentsOf(mc.player.currentScreenHandler.slots.get(5).getStack()).get(0).isOf(Items.TOTEM_OF_UNDYING));
 		});
 
+		part("K");
 		// K: pulled away while the box is out: it stops and says where the box is.
 		reset();
 		boxInChest(5);
@@ -923,6 +1007,7 @@ public final class SelfTestGrab {
 			check("K: keys let go", !mc.options.forwardKey.isPressed());
 		});
 
+		part("L");
 		// L: someone grabs the dropped box: it says so rather than hanging.
 		reset();
 		boxInChest(5);
@@ -938,6 +1023,7 @@ public final class SelfTestGrab {
 		waitFor("bot to stop", 300, () -> !BoxGrab.running());
 		then("L", () -> check("L: reports the box gone: " + BoxGrab.lastMessage, !BoxGrab.lastOk && BoxGrab.lastMessage.contains("gone")));
 
+		part("N");
 		// N: the server refuses the placement outright (a protection plugin, say). The client shows its own guess of the box
 		// at first; the acknowledgement puts that right, so every spot is seen to be refused, and the box goes back unopened.
 		if (remote) log("N: skipped on a real server");
@@ -973,6 +1059,7 @@ public final class SelfTestGrab {
 			});
 		}
 
+		part("O");
 		// O: the speed setting, slowest to fastest: all correct, and it really changes how long it takes.
 		int[] timed = new int[3];
 		int[] speeds = {50, 200, 500};
@@ -1007,6 +1094,7 @@ public final class SelfTestGrab {
 			check("O: the slowest setting takes clearly longer (" + timed[0] + " vs " + timed[1] + ", " + timed[2] + ")", timed[0] > timed[1] + 15 && timed[0] > timed[2] + 15);
 		});
 
+		part("P");
 		// P: the clicks get lost on the way (a server not keeping up): the box isn't broken until the items are really out.
 		reset();
 		boxInChest(5);
@@ -1027,6 +1115,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("P");
 
+		part("Q");
 		// Q: several boxes in one go. Tabs, a plan across them, each one back where it was.
 		reset();
 		boxInChest(5);
@@ -1051,6 +1140,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("Q");
 
+		part("R");
 		// R: putting things in, whole stacks and any amount, and taking at the same time.
 		reset();
 		boxInChest(5);
@@ -1122,6 +1212,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("R2");
 
+		part("S");
 		// S: search across boxes, by real typing; All means all of what's showing.
 		reset();
 		boxInChest(5);
@@ -1148,6 +1239,7 @@ public final class SelfTestGrab {
 		keys(GLFW.GLFW_KEY_ESCAPE);
 		then("S5", () -> check("S: Esc clears the search first, then closes", !BoxPicker.isOpen()));
 
+		part("T");
 		// T: typed amounts of any size, spreading over stacks and between boxes.
 		reset();
 		boxOf(5, "{slot:0,item:{id:\"ender_pearl\",count:16}},{slot:1,item:{id:\"ender_pearl\",count:16}},{slot:8,item:{id:\"golden_apple\",count:64}}");
@@ -1176,6 +1268,7 @@ public final class SelfTestGrab {
 		then("T6", () -> check("T: exactly those amounts: " + BoxGrab.lastMessage, BoxGrab.lastOk && count(Items.ENDER_PEARL) == 40 && count(Items.GOLDEN_APPLE) == 1));
 		checkWorldClean("T");
 
+		part("U");
 		// U: sort: merged and in order, nothing lost.
 		reset();
 		boxOf(5, "{slot:20,item:{id:\"stone\",count:10}},{slot:3,item:{id:\"apple\",count:30}},{slot:9,item:{id:\"stone\",count:20}},{slot:15,item:{id:\"apple\",count:50}},{slot:1,item:{id:\"bread\",count:5}}");
@@ -1195,6 +1288,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("U");
 
+		part("V");
 		// V: kits: save by name, top up to it, only what you're short of, remembered after a reload; then delete.
 		reset();
 		then("no kits", () -> {
@@ -1233,6 +1327,7 @@ public final class SelfTestGrab {
 		then("V5", () -> check("V: click again deletes", BoxKits.kits().isEmpty()));
 		hit("CANCEL");
 
+		part("W");
 		// W: top up, match and put all.
 		reset();
 		boxInChest(5);
@@ -1255,23 +1350,22 @@ public final class SelfTestGrab {
 		then("W3", () -> check("W: Shift includes it", BoxPicker.testStore(3) == 5));
 		hit("CANCEL");
 
+		part("X");
 		// X: the speed slider, Instant and Guard, right there in the panel.
 		reset();
 		boxInChest(5);
 		openChest();
 		openPickerOn(5);
-		then("more", () -> BoxPicker.testSetMore(true));
-		pause(2);
+		drawn();
 		then("slide", () -> {
 			int[] at = BoxPicker.testButton("SPEED");
-			mouseTo(at[0] - 70, at[1]);
+			mouseTo(at[0] - (int) (80 * BoxPicker.testFit()), at[1]);
 			clickButton(GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
 			check("X: left end of the slider is slow (" + ModConfig.INSTANCE.boxPickerSpeed + ")", ModConfig.INSTANCE.boxPickerSpeed <= 100);
-			mouseTo(at[0] + 80, at[1]);
+			mouseTo(at[0] + (int) (82 * BoxPicker.testFit()), at[1]);
 			clickButton(GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
 			check("X: right end is fast (" + ModConfig.INSTANCE.boxPickerSpeed + ")", ModConfig.INSTANCE.boxPickerSpeed >= 475);
 			ModConfig.INSTANCE.boxPickerSpeed = 200;
-			BoxPicker.testSetMore(false);
 		});
 		pause(2);
 		hit("INSTANT");
@@ -1322,6 +1416,7 @@ public final class SelfTestGrab {
 		pause(2);
 		hit("CANCEL");
 
+		part("AA");
 		// AA: stop part way: everything goes back, nothing else starts.
 		reset();
 		boxInChest(5);
@@ -1345,6 +1440,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("AA");
 
+		part("AB");
 		// AB: emergency: looking through a box on the ground that you placed: one press and it's in your inventory.
 		reset();
 		pick();
@@ -1453,6 +1549,7 @@ public final class SelfTestGrab {
 			check("AB4: nothing dropped", groundItems() == 0);
 		});
 
+		part("AC");
 		// AC: the loose items in a container: any amount, nothing placed, nothing at risk. Sort it, boxes stay put.
 		reset();
 		boxInChest(5);
@@ -1488,6 +1585,7 @@ public final class SelfTestGrab {
 			check("AC: sorted", slots.get(0).getStack().isOf(Items.COAL) && slots.get(1).getStack().isOf(Items.IRON_INGOT));
 		});
 
+		part("AD");
 		// AD: inside bundles: in a box, and loose in the chest. Any amount of any stack; the rest stays in the bundle.
 		String bundle = "bundle[bundle_contents=[{id:\"ender_pearl\",count:8},{id:\"golden_carrot\",count:20},{id:\"arrow\",count:16}]]";
 		reset();
@@ -1546,7 +1644,8 @@ public final class SelfTestGrab {
 			check("AD: the rest stayed in it", kept != null && kept.size() == 2);
 		});
 
-		// AE: a double chest: pages of loose items, boxes on the second page reached too. A small window: still drawn, nothing thrown.
+		part("AE");
+		// AE: a double chest: all of it at once, boxes in its second half reached too. A huge GUI scale: still all on screen.
 		reset();
 		BlockPos[] doubleChest = new BlockPos[2];
 		then("double", () -> {
@@ -1570,10 +1669,9 @@ public final class SelfTestGrab {
 		});
 		pause(3);
 		hit("TAB0");
-		then("AE", () -> check("AE: two pages of loose items", BoxPicker.testHasButton("PAGED")));
-		hit("PAGED");
+		then("AE", () -> check("AE: all 54 slots and the box at once", BoxPicker.testTabs() == 2 && BoxPicker.testAllShown()));
 		pause(1);
-		shot("16_pages");
+		shot("16_double_chest");
 		then("small", () -> {
 			mc.getWindow().setScaleFactor(4);
 			mc.currentScreen.resize(mc.getWindow().getScaledWidth(), mc.getWindow().getScaledHeight());
@@ -1585,11 +1683,10 @@ public final class SelfTestGrab {
 			check("AE: at a huge GUI scale the whole panel is on screen (" + java.util.Arrays.toString(p) + " in " + mc.getWindow().getScaledWidth() + "x" + mc.getWindow().getScaledHeight() + ")",
 					BoxPicker.isOpen() && p[0] >= 0 && p[1] >= 0 && p[2] <= mc.getWindow().getScaledWidth() && p[3] <= mc.getWindow().getScaledHeight());
 		});
-		hit("PAGEU");
-		then("AE small2", () -> check("AE: and its buttons still work there", BoxPicker.testHasButton("PAGED")));
+		then("AE small2", () -> check("AE: with every box still showing", BoxPicker.testAllShown()));
 		clickCell(1, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
 		pause(2);
-		then("AE small3", () -> check("AE: so do its cells (" + BoxPicker.testWant(1) + ")", BoxPicker.testWant(1) == 5));
+		then("AE small3", () -> check("AE: and its cells still work there (" + BoxPicker.testWant(1) + ")", BoxPicker.testWant(1) == 5));
 		then("back", () -> {
 			mc.onResolutionChanged();
 			mc.currentScreen.resize(mc.getWindow().getScaledWidth(), mc.getWindow().getScaledHeight());
@@ -1599,14 +1696,15 @@ public final class SelfTestGrab {
 
 		// Every message the picker can show has to fit its panel.
 		then("texts", () -> {
-			for (String key : List.of("hint", "hint_box", "hint_inv", "hint_typing", "hint_bundle", "hint_bundle_cell", "safe", "no_pick", "no_spot", "no_room", "no_room_box", "cursor", "survival_only", "nobody", "amount_hint", "nothing_to_top_up",
-					"hint.tab", "hint.kit", "hint.last", "hint.all", "hint.none", "hint.tidy", "hint.instant", "hint.guard", "hint.topup", "hint.match", "hint.storeall", "hint.save", "hint.speed", "hint.take", "hint.cancel", "hint.undo", "hint.more", "confirm_keys", "confirm_arrange", "holding")) {
-				int width = mc.textRenderer.getWidth(net.minecraft.text.Text.translatable("hoardeye.picker." + key));
-				int room = 198;
-				check("picker text '" + key + "' fits (" + width + " of " + room + ")", width <= room);
+			for (String key : List.of("hint", "hint_box", "hint_typing", "hint_bundle", "hint_bundle_cell", "no_room", "no_room_box", "cursor", "survival_only", "nothing_to_top_up", "not_worn", "not_there", "cursed",
+					"hint.tab", "hint.kit", "hint.last", "hint.all", "hint.none", "hint.tidy", "hint.instant", "hint.guard", "hint.ask", "hint.topup", "hint.match", "hint.storeall", "hint.save", "hint.speed", "hint.take", "hint.cancel", "hint.undo", "holding")) {
+				fits("hoardeye.picker." + key, 2);
 			}
+			for (BoxPlace.Why why : BoxPlace.Why.values()) fits("hoardeye.grab.why." + why.name().toLowerCase(java.util.Locale.ROOT), 2);
+			for (String key : List.of("nobody", "no_changes")) fits("hoardeye.picker." + key, 1);
 		});
 
+		part("AH");
 		// AH: the ender chest above your head. Clicked on the face you can see, not on a lid out of view.
 		reset();
 		BlockPos[] high = new BlockPos[1];
@@ -1622,6 +1720,7 @@ public final class SelfTestGrab {
 			check("AH: the face clicked is one in view (" + BoxGrab.lastReopenAim.getSide() + ")", BoxGrab.lastReopenAim.getSide() != Direction.UP);
 		});
 
+		part("AI");
 		// AI: at the edge of reach, and the only place for the box is away from the ender chest. It has to walk back.
 		reset();
 		BlockPos[] far = new BlockPos[1];
@@ -1638,6 +1737,7 @@ public final class SelfTestGrab {
 		then("AI spots", () -> BoxGrab.testOnlySpots = null);
 		then("AI2", () -> check("AI: the box had to go away from the chest (" + String.valueOf(BoxGrab.spot()) + ")", BoxGrab.spot() != null && BoxGrab.spot().getX() == origin.getX() + 2));
 
+		part("AJ");
 		// AJ: a server that hides chests: this client sees only air where it's standing.
 		reset();
 		BlockPos[] hidden = new BlockPos[1];
@@ -1651,6 +1751,7 @@ public final class SelfTestGrab {
 			check("AJ: still known as the container", hidden[0].equals(BoxGrab.openContainer(mc)));
 		});
 
+		part("AK");
 		// AK: its own storage: drag, click to carry, right for half, undo. Then confirm, and the bot makes it real, slot for slot.
 		reset();
 		boxInChest(5);
@@ -1703,7 +1804,7 @@ public final class SelfTestGrab {
 		then("AK7", () -> check("AK: moved within the box isn't a take (" + BoxPicker.testWant(26) + ")", BoxPicker.testWant(26) == 0 && BoxPicker.testBoxSlot(25).isOf(Items.FIREWORK_ROCKET)));
 		// Confirm.
 		then("AK confirm on", () -> {
-			ModConfig.INSTANCE.boxPickerConfirm = true;
+			ModConfig.INSTANCE.boxPickerAskFirst = true;
 			key(GLFW.GLFW_KEY_ENTER);
 		});
 		pause(3);
@@ -1737,10 +1838,11 @@ public final class SelfTestGrab {
 			List<ItemStack> in = contentsOf(box);
 			check("AK: the dirt is in the very cell you chose (" + in.get(1) + ")", box.isOf(Items.RED_SHULKER_BOX) && in.get(1).isOf(Items.DIRT) && in.get(1).getCount() == 32);
 			check("AK: the rockets moved where you put them (" + in.get(25) + ", " + in.get(26) + ")", in.get(25).isOf(Items.FIREWORK_ROCKET) && in.get(26).isEmpty());
-			ModConfig.INSTANCE.boxPickerConfirm = false;
+			ModConfig.INSTANCE.boxPickerAskFirst = false;
 		});
 		checkWorldClean("AK");
 
+		part("AM");
 		// AM: rearranging only your inventory is a plan of its own, and swaps work with no free slot needed.
 		reset();
 		boxInChest(5);
@@ -1767,6 +1869,7 @@ public final class SelfTestGrab {
 			check("AM: no box was touched", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
 		});
 
+		part("AN");
 		// AN: from one box's tab to another's: carried across, and it happens in the right order.
 		reset();
 		boxOf(5, "{slot:0,item:{id:\"diamond\",count:40}}");
@@ -1801,6 +1904,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("AN");
 
+		part("AL");
 		// AL: take one thing, then a few, from the same box in an ender chest. It goes back to its own slot each time.
 		reset();
 		BlockPos[] again = new BlockPos[1];
@@ -1840,6 +1944,7 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean("AL");
 
+		part("AO");
 		// AO: a fussy server, as a real one can be. No opening with a shulker in hand, none unless you're really looking at it,
 		// and the first tries refused. It still has to get back in, promptly, by clicking the way a person does.
 		if (!remote) {
@@ -1887,6 +1992,7 @@ public final class SelfTestGrab {
 			});
 		}
 
+		part("AP");
 		// AP: ender chest at every speed, with a pickaxe as you'd really have it: right, and back in promptly each time.
 		for (int speed : new int[]{100, 200, 500}) {
 			reset();
@@ -1906,6 +2012,7 @@ public final class SelfTestGrab {
 			});
 		}
 
+		part("AQ");
 		// AQ: it shuts the chest when it's done, and the box really is in there when you open it again.
 		for (boolean inEnder : new boolean[]{true, false}) {
 			String aq = "AQ " + (inEnder ? "ender chest" : "chest");
@@ -1965,6 +2072,7 @@ public final class SelfTestGrab {
 			pause(3);
 		}
 
+		part("AR");
 		// AR: when it couldn't do the job it leaves the chest open for you.
 		reset();
 		boxInChest(3);
@@ -1983,6 +2091,7 @@ public final class SelfTestGrab {
 			check("AR: the chest stays open (" + mc.currentScreen + ")", mc.currentScreen instanceof GenericContainerScreen);
 		});
 
+		part("AF");
 		// AF: a screen no block opened isn't the chest you used last. The box must not go into that chest afterwards.
 		reset();
 		openChest();
@@ -2005,6 +2114,7 @@ public final class SelfTestGrab {
 		});
 		pause(5);
 
+		part("AG");
 		// AG: asking the server for the truth must never throw away what it thinks is on the cursor.
 		if (!remote) {
 			reset();
@@ -2025,6 +2135,7 @@ public final class SelfTestGrab {
 			then("AG3", () -> check("AG: and it's back in the inventory on closing (" + mc.player.getInventory().count(Items.DIAMOND) + ")", mc.player.getInventory().count(Items.DIAMOND) == 5));
 		}
 
+		part("AS");
 		// AS: the box won't open the first two times (an anti-cheat dropping a right-click straight after a placement, say).
 		// Each refusal is acknowledged with no screen, so it's seen at once and tried again, not after a fixed wait.
 		if (remote) log("AS: skipped on a real server");
@@ -2050,6 +2161,7 @@ public final class SelfTestGrab {
 			checkWorldClean("AS");
 		}
 
+		part("AT");
 		// AT: someone else breaks the box while it's open and items are coming out. It sees the block go, picks the drop up
 		// and puts it back where it was: nothing is lost and nothing is left on the ground.
 		if (remote) log("AT: skipped on a real server");
@@ -2084,6 +2196,300 @@ public final class SelfTestGrab {
 			checkWorldClean("AT");
 		}
 
+		// BA: anywhere a hand could: one kind of floor after another, with everything else around you out of bounds.
+		part("BA");
+		for (String floor : List.of("stone_slab", "oak_stairs", "snow[layers=3]", "short_grass", "oak_fence", "farmland", "glass", "carved_pumpkin", "white_carpet", "crafting_table")) {
+			// Stood on a slab and crouching, your eyes are below the top of it: nobody can click there.
+			if (SLABS && floor.equals("crafting_table")) continue;
+			reset();
+			boxInChest(5);
+			pick();
+			then("BA " + floor, () -> {
+				BlockPos at = origin.add(-1, 0, 0);
+				cmd("setblock " + at.getX() + " " + at.getY() + " " + at.getZ() + " " + floor);
+				BoxGrab.testOnlySpots = cell -> cell.getX() == at.getX() && cell.getZ() == at.getZ();
+			});
+			pause(10);
+			placeRun("BA " + floor);
+		}
+
+		// BB: nothing to stand it on: against a wall, under a ceiling, on top of the chest itself (crouching, or it'd open).
+		part("BB");
+		for (String where : List.of("wall", "ceiling", "chest top")) {
+			if (SLABS && where.equals("chest top")) continue;
+			reset();
+			boxInChest(5);
+			pick();
+			then("BB " + where, () -> {
+				int x = origin.getX(), y = origin.getY(), z = origin.getZ();
+				BlockPos cell = where.equals("wall") ? new BlockPos(x - 1, y + 1, z) : where.equals("ceiling") ? new BlockPos(x - 1, y + 1, z + 1) : chest.up();
+				if (where.equals("wall")) cmd("setblock " + (x - 2) + " " + (y + 1) + " " + z + " stone");
+				if (where.equals("ceiling")) cmd("setblock " + (x - 1) + " " + (y + 2) + " " + (z + 1) + " stone");
+				BoxGrab.testOnlySpots = at -> at.equals(cell);
+			});
+			pause(10);
+			placeRun("BB " + where);
+		}
+
+		// BC: armour and the offhand: out of a box and on, with what you had on going into that box.
+		part("BC");
+		reset();
+		boxOf(5, "{slot:0,item:{id:\"diamond_helmet\",count:1}},{slot:1,item:{id:\"totem_of_undying\",count:1}},{slot:2,item:{id:\"diamond_boots\",count:1}}");
+		pick();
+		then("BC on", () -> {
+			cmd("item replace entity @s armor.head with iron_helmet");
+			cmd("item replace entity @s weapon.offhand with shield");
+			cmd("item replace entity @s armor.legs with iron_leggings");
+		});
+		pause(10);
+		openChest();
+		openPickerOn(5);
+		then("BC W", () -> {
+			at(BoxPicker.testCell(0));
+			key(GLFW.GLFW_KEY_W);
+		});
+		pause(2);
+		then("BC F", () -> {
+			at(BoxPicker.testCell(1));
+			key(GLFW.GLFW_KEY_F);
+		});
+		pause(2);
+		clickCell(2, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+		pause(2);
+		clickInv(37, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+		shot("21_gear");
+		then("BC plan", () -> {
+			check("BC: W wears it, the old helmet takes its place in the box", BoxPicker.testInvSlot(39).isOf(Items.DIAMOND_HELMET) && BoxPicker.testBoxSlot(0).isOf(Items.IRON_HELMET));
+			check("BC: F swaps the offhand", BoxPicker.testInvSlot(40).isOf(Items.TOTEM_OF_UNDYING) && BoxPicker.testBoxSlot(1).isOf(Items.SHIELD));
+			check("BC: Shift-click fills an empty armour slot", BoxPicker.testInvSlot(36).isOf(Items.DIAMOND_BOOTS));
+			check("BC: Shift-click takes the leggings off into the box", BoxPicker.testInvSlot(37).isEmpty() && BoxPicker.testStore(37) == 1);
+			check("BC: nothing has really moved", mc.player.getInventory().getStack(39).isOf(Items.IRON_HELMET));
+			check("BC: no problem with it: " + BoxPicker.testProblem().orElse("(none)"), BoxPicker.testProblem().isEmpty());
+		});
+		pressEnterAndWait();
+		then("BC results", () -> {
+			PlayerInventory inv = mc.player.getInventory();
+			check("BC: done: " + BoxGrab.lastMessage, BoxGrab.lastOk);
+			check("BC: wearing it (" + inv.getStack(39) + ", " + inv.getStack(37) + ", " + inv.getStack(36) + ", " + inv.getStack(40) + ")", inv.getStack(39).isOf(Items.DIAMOND_HELMET)
+					&& inv.getStack(37).isEmpty() && inv.getStack(36).isOf(Items.DIAMOND_BOOTS) && inv.getStack(40).isOf(Items.TOTEM_OF_UNDYING));
+			if (mc.player.currentScreenHandler != mc.player.playerScreenHandler) mc.player.closeHandledScreen();
+		});
+		pause(5);
+		openChest();
+		then("BC box", () -> {
+			List<ItemStack> in = contentsOf(mc.player.currentScreenHandler.slots.get(5).getStack());
+			check("BC: what you had on is in the box (" + in + ")", in.stream().anyMatch(x -> x.isOf(Items.IRON_HELMET)) && in.stream().anyMatch(x -> x.isOf(Items.SHIELD)) && in.stream().anyMatch(x -> x.isOf(Items.IRON_LEGGINGS)));
+			check("BC: and nothing else is on you", count(Items.IRON_HELMET) + count(Items.SHIELD) + count(Items.IRON_LEGGINGS) + count(Items.DIAMOND_HELMET) == 0);
+		});
+		checkWorldClean("BC");
+
+		// BD: only what you wear changes: no box needed. A cursed piece stays on.
+		part("BD");
+		reset();
+		boxInChest(5);
+		then("BD on", () -> {
+			cmd("item replace entity @s armor.head with carved_pumpkin[enchantments={binding_curse:1}]");
+			cmd("item replace entity @s armor.feet with iron_boots");
+			cmd("item replace entity @s hotbar.2 with diamond_chestplate");
+			cmd("item replace entity @s hotbar.3 with diamond_helmet");
+		});
+		pause(10);
+		openChest();
+		openPickerOn(5);
+		for (int slot : new int[]{2, 3, 36}) {
+			then("BD W " + slot, () -> {
+				at(BoxPicker.testInv(slot));
+				key(GLFW.GLFW_KEY_W);
+				if (slot == 3) check("BD: cursed: " + BoxPicker.testNote(), !BoxPicker.testNote().isEmpty() && BoxPicker.testInvSlot(39).isOf(Items.CARVED_PUMPKIN));
+			});
+			pause(2);
+		}
+		pressEnterAndWait2();
+		then("BD results", () -> {
+			PlayerInventory inv = mc.player.getInventory();
+			check("BD: on, off and left alone (" + inv.getStack(38) + ", " + inv.getStack(36) + ", " + inv.getStack(39) + ")", inv.getStack(38).isOf(Items.DIAMOND_CHESTPLATE) && inv.getStack(36).isEmpty()
+					&& inv.getStack(39).isOf(Items.CARVED_PUMPKIN) && count(Items.IRON_BOOTS) == 1);
+		});
+
+		// BE: a whole double chest of boxes on screen at once; a search puts what it finds first; amounts leave your arranging alone.
+		part("BE");
+		reset();
+		then("BE double", () -> {
+			cmd("setblock " + chestAt() + " chest[type=left,facing=east]");
+			cmd("setblock " + chest.getX() + " " + chest.getY() + " " + (chest.getZ() + 1) + " chest[type=right,facing=east]");
+		});
+		pause(8);
+		then("BE fill", () -> {
+			for (int i = 0; i < 16; i++) cmd("item replace block " + chestAt() + " container." + i + " with blue_shulker_box[container=[{slot:0,item:{id:\"" + (i == 12 ? "ender_pearl" : "stone") + "\",count:16}},{slot:4,item:{id:\"dirt\",count:64}}]]");
+		});
+		pause(10);
+		openChest();
+		then("BE G", () -> {
+			mouseTo(2, 2);
+			key(GLFW.GLFW_KEY_G);
+		});
+		pause(3);
+		drawn();
+		shot("22_many");
+		then("BE speed", () -> {
+			BoxPicker.testDrawTime = 0;
+			frameMark = BoxPicker.testFrames;
+		});
+		pause(40);
+		then("BE speed", () -> log("BE: " + BoxPicker.testDrawTime / 1000 / Math.max(1, BoxPicker.testFrames - frameMark) + " us a frame over " + (BoxPicker.testFrames - frameMark) + " frames, slowest look for a spot " + BoxPicker.slowestCheck + " ms"));
+		then("BE all", () -> check("BE: 16 boxes and the chest, all at once (" + BoxPicker.testTabs() + ")", BoxPicker.testTabs() == 17 && BoxPicker.testAllShown()));
+		drag(() -> BoxPicker.testCellIn(1, 0), () -> BoxPicker.testInv(22), GLFW.GLFW_MOUSE_BUTTON_LEFT);
+		drop(GLFW.GLFW_MOUSE_BUTTON_LEFT);
+		then("BE type", () -> {
+			at(BoxPicker.testCellIn(2, 4));
+			key(GLFW.GLFW_KEY_5);
+		});
+		drawn();
+		then("BE kept", () -> check("BE: a typed amount keeps what you'd placed by hand (" + BoxPicker.testInvSlot(22) + ")", BoxPicker.testInvSlot(22).isOf(Items.STONE) && BoxPicker.testWantIn(2, 4) == 5 && BoxPicker.testWantIn(1, 0) == 16));
+		keys(GLFW.GLFW_KEY_ENTER);
+		hit("SEARCH");
+		type("pearl");
+		drawn();
+		shot("23_search_many");
+		then("BE found", () -> check("BE: the box with pearls comes first (" + BoxPicker.testFirst() + ")", BoxPicker.testFirst() == 13));
+		hit("CANCEL");
+
+		// BF: what you wear into the chest itself: no box comes out, so the chest has to shut and open again on the way.
+		part("BF");
+		reset();
+		boxInChest(5);
+		then("BF on", () -> cmd("item replace entity @s armor.chest with iron_chestplate"));
+		pause(10);
+		openChest();
+		openPickerOn(5);
+		hit("TAB0");
+		drag(() -> BoxPicker.testInv(38), () -> BoxPicker.testCell(20), GLFW.GLFW_MOUSE_BUTTON_LEFT);
+		drop(GLFW.GLFW_MOUSE_BUTTON_LEFT);
+		pressEnterAndWait();
+		then("BF", () -> {
+			check("BF: done: " + BoxGrab.lastMessage, BoxGrab.lastOk);
+			check("BF: the chest is still open", mc.currentScreen instanceof GenericContainerScreen);
+			check("BF: off you and in that very slot of the chest", mc.player.getInventory().getStack(38).isEmpty()
+					&& mc.player.currentScreenHandler.slots.get(20).getStack().isOf(Items.IRON_CHESTPLATE));
+			check("BF: the box never moved", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
+		});
+
+		// BG: cut short with your helmet already off: it goes back on, and the box goes back.
+		part("BG");
+		reset();
+		boxInChest(5);
+		then("BG on", () -> cmd("item replace entity @s armor.head with iron_helmet"));
+		pause(10);
+		openChest();
+		openPickerOn(5);
+		clickInv(39, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+		then("BG refuse", () -> refusePlacing = true);
+		pressEnterAndWait();
+		then("BG", () -> {
+			refusePlacing = false;
+			check("BG: it says it couldn't: " + BoxGrab.lastMessage, !BoxGrab.lastOk);
+			check("BG: the helmet is back on", mc.player.getInventory().getStack(39).isOf(Items.IRON_HELMET));
+			if (mc.player.currentScreenHandler != mc.player.playerScreenHandler) mc.player.closeHandledScreen();
+		});
+		pause(5);
+		openChest();
+		then("BG box", () -> check("BG: the box is back in its slot", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX)));
+
+		// BH: over and over: a different stack to a different slot each time, by drag. Always that stack, that slot, and the box home.
+		part("BH");
+		reset();
+		StringBuilder many = new StringBuilder();
+		Item[] kinds = {Items.DIAMOND, Items.EMERALD, Items.COAL, Items.REDSTONE, Items.LAPIS_LAZULI, Items.QUARTZ, Items.FLINT, Items.BONE, Items.STRING, Items.FEATHER, Items.LEATHER, Items.BRICK};
+		for (int i = 0; i < kinds.length; i++) many.append(i == 0 ? "" : ",").append("{slot:").append(i * 2).append(",item:{id:\"").append(net.minecraft.registry.Registries.ITEM.getId(kinds[i])).append("\",count:").append(i + 20).append("}}");
+		boxOf(5, many.toString());
+		then("BH focus", () -> mc.options.pauseOnLostFocus = true);
+		then("BH pickaxe", () -> cmd("item replace entity @s hotbar.8 with netherite_pickaxe[enchantments={efficiency:5}]"));
+		pause(5);
+		openChest();
+		for (int i = 0; i < kinds.length; i++) {
+			int n = i, to = i * 3 % 35 == 8 ? 34 : i * 3 % 35;
+			openPickerOn(5);
+			drag(() -> BoxPicker.testCell(n * 2), () -> BoxPicker.testInv(to), GLFW.GLFW_MOUSE_BUTTON_LEFT);
+			drop(GLFW.GLFW_MOUSE_BUTTON_LEFT);
+			pressEnterAndWait();
+			then("BH " + n, () -> {
+				ItemStack got = mc.player.getInventory().getStack(to), box = mc.player.currentScreenHandler.slots.get(5).getStack();
+				check("BH: run " + (n + 1) + ": " + (n + 20) + " " + kinds[n] + " in slot " + to + " (" + got + "): " + BoxGrab.lastMessage, BoxGrab.lastOk && got.isOf(kinds[n]) && got.getCount() == n + 20);
+				boolean rest = box.isOf(Items.BLUE_SHULKER_BOX);
+				for (int k = 0; rest && k < kinds.length; k++) rest = k <= n ? contentsOf(box).get(k * 2).isEmpty() : contentsOf(box).get(k * 2).getCount() == k + 20;
+				check("BH: run " + (n + 1) + ": box home, everything else in it untouched", rest);
+			});
+		}
+		checkWorldClean("BH");
+		then("BH focus off", () -> mc.options.pauseOnLostFocus = false);
+
+		// BJ: the drop ends up behind a wall, or down the far side of a fence: round it, and home.
+		part("BJ");
+		for (String wall : List.of("glass", "oak_fence")) {
+			reset();
+			boxInChest(5);
+			pick();
+			then("BJ " + wall, () -> {
+				int x = origin.getX(), y = origin.getY(), z = origin.getZ();
+				cmd("fill " + (x - 2) + " " + y + " " + (z - 1) + " " + (x - 2) + " " + y + " " + (z + 1) + " " + wall);
+				if (wall.equals("glass")) cmd("fill " + (x - 2) + " " + (y + 1) + " " + (z - 1) + " " + (x - 2) + " " + (y + 1) + " " + (z + 1) + " glass");
+			});
+			pause(10);
+			openChest();
+			openPickerOn(5);
+			clickCell(9, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+			pause(1);
+			then("BJ throw", () -> throwDrop = new Vec3d(origin.getX() - 2.7, origin.getY() + 0.1, origin.getZ() + 0.5));
+			pressEnterAndWait();
+			then("BJ " + wall + " done", () -> {
+				check("BJ: the drop really went behind the " + wall, throwDrop == null);
+				throwDrop = null;
+				check("BJ: fetched from behind the " + wall + " and put back: " + BoxGrab.lastMessage, BoxGrab.lastOk && count(Items.ENDER_PEARL) == 16);
+				check("BJ: the box is home", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
+				check("BJ: nothing left on the ground", groundItems() == 0);
+			});
+		}
+
+		// BI: a storage aisle: one block wide, chests both sides, a low ceiling, boxes from a chest and an ender chest, again and again.
+		part("BI");
+		reset();
+		then("BI build", () -> {
+			int x = origin.getX(), y = origin.getY(), z = origin.getZ();
+			for (int side : new int[]{-1, 1}) {
+				cmd("fill " + (x + side) + " " + y + " " + (z - 5) + " " + (x + side) + " " + (y + 2) + " " + (z + 5) + " stone");
+				for (int d = -2; d <= 2; d++) for (int up = 0; up < 2; up++) cmd("setblock " + (x + side) + " " + (y + up) + " " + (z + d) + " chest[facing=" + (side < 0 ? "east" : "west") + "]");
+			}
+			// Not in the top row: under a solid block it wouldn't open for anyone.
+			cmd("setblock " + (x + 1) + " " + y + " " + (z + 1) + " ender_chest[facing=west]");
+			cmd("fill " + (x - 1) + " " + (y + 2) + " " + (z - 5) + " " + (x + 1) + " " + (y + 2) + " " + (z + 5) + " stone");
+			cmd("item replace block " + (x + 1) + " " + y + " " + z + " container.5 with " + KIT);
+			cmd("item replace entity @s enderchest.5 with " + KIT);
+			cmd("item replace entity @s hotbar.8 with netherite_pickaxe[enchantments={efficiency:5}]");
+		});
+		pause(15);
+		int[][] takes = {{9, 20, 16}, {10, 0, 64}, {26, 33, 64}, {20, 12, 1}};
+		for (boolean ender1 : new boolean[]{false, true}) {
+			for (int[] take : takes) {
+				String name = "BI " + (ender1 ? "ender chest" : "chest") + " " + take[0] + " to " + take[1];
+				int slot = take[1] + (ender1 ? 1 : 0);
+				then(name, () -> openBlockInView(origin.add(1, 0, ender1 ? 1 : 0)));
+				waitFor(name + " screen", 100, () -> mc.currentScreen instanceof GenericContainerScreen && mc.player.currentScreenHandler.getRevision() != 0);
+				openPickerOn(5);
+				drag(() -> BoxPicker.testCell(take[0]), () -> BoxPicker.testInv(slot), GLFW.GLFW_MOUSE_BUTTON_LEFT);
+				drop(GLFW.GLFW_MOUSE_BUTTON_LEFT);
+				pressEnterAndWait();
+				then(name + " done", () -> {
+					ItemStack got = mc.player.getInventory().getStack(slot);
+					check(name + ": in the slot you chose (" + got + "), box set down at " + BoxGrab.spot() + ": " + BoxGrab.lastMessage, BoxGrab.lastOk && got.getCount() == take[2] && !got.isEmpty());
+					check(name + ": the box is home", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX) && contentsOf(mc.player.currentScreenHandler.slots.get(5).getStack()).get(take[0]).isEmpty());
+					mc.player.closeHandledScreen();
+				});
+				pause(5);
+			}
+		}
+		checkWorldClean("BI");
+
+		part("M");
 		// M: switched off in settings.
 		reset();
 		boxInChest(5);

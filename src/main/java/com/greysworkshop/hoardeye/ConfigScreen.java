@@ -38,7 +38,7 @@ public class ConfigScreen extends OptionsScreen {
 					r.toggle("box_picker_instant", () -> c.boxPickerInstant, v -> c.boxPickerInstant = v);
 					r.toggle("box_picker_sounds", () -> c.boxPickerSounds, v -> c.boxPickerSounds = v);
 					r.toggle("box_picker_guard", () -> c.boxPickerGuard, v -> c.boxPickerGuard = v);
-					r.toggle("box_picker_confirm", () -> c.boxPickerConfirm, v -> c.boxPickerConfirm = v);
+					r.toggle("box_picker_confirm", () -> c.boxPickerAskFirst, v -> c.boxPickerAskFirst = v);
 				}),
 				new Tab("label", r -> {
 					r.header("header.placement");

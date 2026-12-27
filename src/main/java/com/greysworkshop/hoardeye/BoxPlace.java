@@ -54,11 +54,20 @@ final class BoxPlace {
 	private static final double FINE = 2.5;
 	/** The furthest the drop may fall below your feet and still be fetched. */
 	private static final int MAX_FALL = 3;
+	/** How far over your feet a drop is still picked up: your height and half a block. On a slab floor, the top of a fence is 2. */
+	static final double ABOVE = 2.1;
+	/** How much lower your eyes are when you crouch. */
+	private static final double CROUCH_DROP = 0.35;
 	/** Blocks around your feet, nearest first. */
 	private static final int[][] AROUND = around();
 
 	/** Why the last search came up empty. */
 	private static Why why = Why.NOTHING;
+
+	/** Whether the last search came across anything you can see through and reach past, like grass. Without it, looking again is no use. */
+	private static boolean plants;
+	/** Everywhere you could walk to from here, once something has asked. */
+	private static List<BoxWalk.Node> walkable;
 
 	private BoxPlace() {}
 
@@ -75,14 +84,16 @@ final class BoxPlace {
 
 	/** Whether there's anywhere at all: stops at the first good place, so it's cheap enough to ask while you choose. */
 	static boolean any(ClientPlayerEntity p, ClientWorld world, ItemStack box) {
-		return !search(p, world, box, Set.of(), false, false, true).isEmpty() || !search(p, world, box, Set.of(), false, true, true).isEmpty();
+		why = Why.NOTHING;
+		return !search(p, world, box, Set.of(), false, false, true).isEmpty() || plants && !search(p, world, box, Set.of(), false, true, true).isEmpty();
 	}
 
 	/** Every place the box could go, best first, leaving out cells already tried. */
 	static List<Spot> find(ClientPlayerEntity p, ClientWorld world, ItemStack box, Collection<BlockPos> tried, boolean crouch) {
+		why = Why.NOTHING;
 		List<Spot> seen = search(p, world, box, new HashSet<>(tried), crouch, false, false);
 		// Stood in tall grass or vines the crosshair can't get past them, but there's nothing really in the way.
-		return seen.isEmpty() ? search(p, world, box, new HashSet<>(tried), crouch, true, false) : seen;
+		return seen.isEmpty() && plants ? search(p, world, box, new HashSet<>(tried), crouch, true, false) : seen;
 	}
 
 	private static List<Spot> search(ClientPlayerEntity p, ClientWorld world, ItemStack box, Set<BlockPos> tried, boolean crouch, boolean through, boolean anyWillDo) {
@@ -90,8 +101,9 @@ final class BoxPlace {
 		double reach = BoxGrab.reach(p);
 		BlockPos feet = p.getBlockPos();
 		Map<BlockPos, Spot> best = new HashMap<>();
-		Set<String> seen = new HashSet<>();
-		why = Why.NOTHING;
+		Set<Long> seen = new HashSet<>();
+		boolean grassy = false;
+		walkable = null;
 		for (int[] o : AROUND) {
 			BlockPos pos = feet.add(o[0], o[1], o[2]);
 			if (distanceTo(eye, pos) > reach) continue;
@@ -99,16 +111,25 @@ final class BoxPlace {
 			if (state.isAir() || !nextToRoom(world, pos, state)) continue;
 			VoxelShape shape = state.getOutlineShape(world, pos, ShapeContext.of(p));
 			if (shape.isEmpty()) continue;
+			grassy |= state.getCollisionShape(world, pos).isEmpty();
+			boolean into = state.isReplaceable();
 			// Stairs and the like are several boxes, each with faces of its own.
 			for (Box part : shape.getBoundingBoxes()) {
 				Box at = part.offset(pos.getX(), pos.getY(), pos.getZ());
 				for (Direction face : Direction.values()) {
+					// The box would go in the next cell over, which is taken: no need to look.
+					if (!into && !world.getBlockState(pos.offset(face)).isReplaceable()) {
+						no(Why.BLOCKED);
+						continue;
+					}
 					for (Vec3d point : pointsOn(at, face, eye)) {
 						BlockHitResult hit = look(p, world, eye, point, reach, through);
 						if (hit == null || !hit.getBlockPos().equals(pos)) continue;
 						// Each face of a block only needs judging once: the box goes to the same cell from anywhere on it.
-						if (seen.add(pos.asLong() + "/" + hit.getSide())) {
+						if (seen.add(pos.asLong() * 6 + hit.getSide().ordinal())) {
 							Spot spot = judge(p, world, box, hit, crouch, through);
+							// Crouching brings your eyes down: stood on a slab, below the top of the chest you'd be placing on.
+							if (spot != null && spot.sneak() && !p.isInSneakingPose() && from(eye.add(0, -CROUCH_DROP, 0), p, world, box, spot) == null) spot = no(Why.BLOCKED);
 							if (spot != null && !tried.contains(spot.cell())) {
 								if (anyWillDo && spot.score() <= FINE) return List.of(spot);
 								best.merge(spot.cell(), spot, (a, b) -> a.score() <= b.score() ? a : b);
@@ -119,6 +140,7 @@ final class BoxPlace {
 				}
 			}
 		}
+		plants = grassy;
 		List<Spot> list = new ArrayList<>(best.values());
 		list.sort(Comparator.comparingDouble(Spot::score));
 		return list;
@@ -126,7 +148,11 @@ final class BoxPlace {
 
 	/** The same place, aimed at again from where your eyes are now (crouching lowers them). Null if it's out of view. */
 	static Spot again(ClientPlayerEntity p, ClientWorld world, ItemStack box, Spot was) {
-		Vec3d eye = p.getEyePos();
+		walkable = null;
+		return from(p.getEyePos(), p, world, box, was);
+	}
+
+	private static Spot from(Vec3d eye, ClientPlayerEntity p, ClientWorld world, ItemStack box, Spot was) {
 		double reach = BoxGrab.reach(p);
 		BlockPos pos = was.click().getBlockPos();
 		List<Vec3d> points = new ArrayList<>();
@@ -148,6 +174,7 @@ final class BoxPlace {
 	static boolean still(ClientPlayerEntity p, ClientWorld world, ItemStack box, Spot spot) {
 		BlockHitResult hit = look(p, world, p.getEyePos(), spot.click().getPos(), BoxGrab.reach(p), spot.through());
 		if (hit == null || !hit.getBlockPos().equals(spot.click().getBlockPos()) || hit.getSide() != spot.click().getSide()) return false;
+		walkable = null;
 		Spot now = judge(p, world, box, hit, spot.sneak(), spot.through());
 		return now != null && now.cell().equals(spot.cell());
 	}
@@ -233,6 +260,16 @@ final class BoxPlace {
 		Vec3d land = landing(p, world, cell);
 		if (land == null) return null;
 		if (!canFetch(p, world, land)) return no(Why.DROP);
+		if (thin(world, BlockPos.ofFloored(land.x, land.y - 0.6, land.z))) {
+			for (Direction d : Direction.Type.HORIZONTAL) {
+				BlockPos beside = cell.offset(d);
+				if (!world.getBlockState(beside).getCollisionShape(world, beside).isEmpty()) continue;
+				Vec3d off = landing(p, world, beside);
+				if (off == null) return null;
+				if (!canFetch(p, world, off)) return no(Why.DROP);
+			}
+			score += 6;
+		}
 
 		score += Math.hypot(cell.getX() + 0.5 - p.getX(), cell.getZ() + 0.5 - p.getZ()) + Math.abs(land.y - p.getY()) * 0.75;
 		if (!besideYou(p, land)) score += 1;
@@ -304,39 +341,22 @@ final class BoxPlace {
 	/** Near enough to jump into your inventory without a step. */
 	private static boolean besideYou(ClientPlayerEntity p, Vec3d land) {
 		double up = land.y - p.getY();
-		return Math.hypot(land.x - p.getX(), land.z - p.getZ()) <= 1.2 && up > -0.7 && up < 2;
+		return Math.hypot(land.x - p.getX(), land.z - p.getZ()) <= 1.2 && up > -0.7 && up < ABOVE;
 	}
 
-	/** Beside you already, or a few plain steps away: straight there, up a block at most, down a short drop at most. */
+	/** Beside you already, or somewhere you can walk to. Where that is gets worked out once for each search. */
 	private static boolean canFetch(ClientPlayerEntity p, ClientWorld world, Vec3d land) {
 		if (besideYou(p, land)) return true;
-		double x = p.getX(), y = p.getY(), z = p.getZ();
-		double dx = land.x - x, dz = land.z - z, flat = Math.hypot(dx, dz);
-		int steps = (int) Math.ceil(flat / 0.4);
-		for (int n = 1; n <= steps; n++) {
-			double t = Math.min(1, n * 0.4 / flat);
-			double nx = p.getX() + dx * t, nz = p.getZ() + dz * t;
-			if (!fits(p, world, nx, y, nz)) {
-				double up = 0.5;
-				while (up <= 1 && !(fits(p, world, nx, y + up, nz) && fits(p, world, x, y + up, z))) up += 0.5;
-				if (up > 1) break;
-				y += up;
-			}
-			double fell = 0;
-			while (fell < MAX_FALL && fits(p, world, nx, y - 0.25, nz)) {
-				y -= 0.25;
-				fell += 0.25;
-			}
-			if (fell >= MAX_FALL) return false;
-			if (BoxGrab.hurts(world.getBlockState(BlockPos.ofFloored(nx, y + 0.1, nz))) || BoxGrab.hurts(world.getBlockState(BlockPos.ofFloored(nx, y - 0.3, nz)))) return false;
-			x = nx;
-			z = nz;
-			if (Math.hypot(land.x - x, land.z - z) <= 1.1 && land.y - y > -0.7 && land.y - y < 2) return true;
-		}
-		return Math.hypot(land.x - x, land.z - z) <= 1.1 && land.y - y > -0.7 && land.y - y < 2;
+		if (walkable == null) walkable = BoxWalk.flood(p, world, n -> false);
+		for (BoxWalk.Node n : walkable) if (BoxWalk.picksUp(n, land)) return true;
+		return false;
 	}
 
-	private static boolean fits(ClientPlayerEntity p, ClientWorld world, double x, double y, double z) {
-		return world.isSpaceEmpty(p, p.getBoundingBox().offset(x - p.getX(), y - p.getY() + 0.01, z - p.getZ()).contract(0.02, 0, 0.02));
+	/** A fence post, a wall, a rod: the drop may well roll off it, to any side. */
+	private static boolean thin(ClientWorld world, BlockPos at) {
+		VoxelShape shape = world.getBlockState(at).getCollisionShape(world, at);
+		if (shape.isEmpty()) return false;
+		Box b = shape.getBoundingBox();
+		return b.getLengthX() < 0.8 || b.getLengthZ() < 0.8;
 	}
 }

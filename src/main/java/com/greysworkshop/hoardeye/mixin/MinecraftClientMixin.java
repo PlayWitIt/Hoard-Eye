@@ -18,4 +18,13 @@ public abstract class MinecraftClientMixin {
 	private void hoardeye$holdKeys(CallbackInfo ci) {
 		if (BoxGrab.controlsInput()) ci.cancel();
 	}
+
+	/**
+	 * Switching to another window opens the menu, which in single player stops the game: with the box standing there.
+	 * It opens as usual once the box is back. Pressing Esc yourself is not this.
+	 */
+	@Inject(method = "openGameMenu", at = @At("HEAD"), cancellable = true)
+	private void hoardeye$finishFirst(boolean pauseOnly, CallbackInfo ci) {
+		if (BoxGrab.running() && !((MinecraftClient) (Object) this).isWindowFocused()) ci.cancel();
+	}
 }

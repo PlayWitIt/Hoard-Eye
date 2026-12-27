@@ -188,7 +188,7 @@ public final class BoxGrab {
 	/** Picking up began with clicks the server may never have seen (it shut the box first): its copy of the inventory was asked for. */
 	private static boolean collectSynced;
 	private static Direction breakFace = Direction.UP;
-	private static int openTries, breakTries, reopenTries, putBackTries, fixes, dropUnseen, roomTries;
+	private static int openTries, breakTries, reopenTries, putBackTries, fixes, dropUnseen, besideDrop, roomTries;
 	/** When the box was confirmed open and ready: the HUD says so for a moment. */
 	private static int readyTick = -100;
 	private static double nextAction, pace;
@@ -216,7 +216,7 @@ public final class BoxGrab {
 	private static final Map<Integer, ItemStack> gearBefore = new LinkedHashMap<>();
 	private static final Map<String, Integer> gotTotals = new LinkedHashMap<>(), storedTotals = new LinkedHashMap<>();
 	private static int boxesBack, runNumber, runTotal;
-	private static boolean stopRequested, queueFailed, anyTidy;
+	private static boolean stopRequested, queueFailed, anyTidy, boxSkipped;
 	/** Just getting a box you've got open off the ground and into your inventory. */
 	private static boolean grabbing;
 
@@ -472,6 +472,7 @@ public final class BoxGrab {
 		finalPins = new LinkedHashMap<>();
 		gearOff.clear();
 		gearBefore.clear();
+		boxSkipped = false;
 		gotTotals.clear();
 		storedTotals.clear();
 		notes.clear();
@@ -486,6 +487,8 @@ public final class BoxGrab {
 		ClientPlayerEntity p = client.player;
 		if (next == null || p == null) {
 			if (p != null && (queueFailed || stopRequested)) finalPins = dressAgain(p.getInventory());
+			// A box that couldn't be set down never took what you had on for it.
+			else if (p != null && boxSkipped) finalPins.putAll(dressAgain(p.getInventory()));
 			if (p != null && !finalPins.isEmpty()) {
 				arrangeSkip.clear();
 				arrangePasses = 0;
@@ -633,7 +636,7 @@ public final class BoxGrab {
 		boxSyncId = containerSyncId = putTarget = -1;
 		boxHandler = null;
 		collectSynced = false;
-		openTries = breakTries = reopenTries = putBackTries = fixes = dropUnseen = roomTries = 0;
+		openTries = breakTries = reopenTries = putBackTries = fixes = dropUnseen = besideDrop = roomTries = 0;
 		readyTick = -100;
 		takeTries = 0;
 		pace = pace();
@@ -1930,12 +1933,14 @@ public final class BoxGrab {
 				BoxHud.cue(BoxHud.Cue.WARN);
 			}
 		}
-		if (p.getBoundingBox().expand(0.9, 0.4, 0.9).intersects(drop.getBoundingBox())) return;
+		// In reach, so it comes by itself; if it still hasn't after a while, closer.
+		if (p.getBoundingBox().expand(0.9, 0.4, 0.9).intersects(drop.getBoundingBox()) && (!hasEmptySlot(inv) || ++besideDrop < 40)) return;
 		if (p.getEntityPos().distanceTo(drop.getEntityPos()) > WALK_LIMIT + 2) {
 			abort(client, tr("left_drop", spot.toShortString()));
 			return;
 		}
-		if (!walkToward(p, world, drop.getEntityPos())) {
+		Vec3d lying = drop.getEntityPos();
+		if (!walkTo(p, world, lying, n -> BoxWalk.picksUp(n, lying))) {
 			if (stageTicks % 40 == 0) HoardEyeClient.LOGGER.info("Box picker: can't walk safely to the drop at {}", drop.getBlockPos().toShortString());
 		} else if (hasEmptySlot(inv)) {
 			detail = tr("detail.to_drop");
@@ -1981,6 +1986,12 @@ public final class BoxGrab {
 
 	// ---- Walking, only ever a few steps, and never off an edge or into something that hurts ----
 
+	/** One tick's walking on the way to {@code target}: round whatever is in between if need be, straight there if that's not known. */
+	private static boolean walkTo(ClientPlayerEntity p, ClientWorld world, Vec3d target, Predicate<BoxWalk.Node> goal) {
+		Vec3d next = BoxWalk.next(p, world, goal);
+		return next != null && walkToward(p, world, next) || walkToward(p, world, target);
+	}
+
 	private static boolean walkToward(ClientPlayerEntity p, ClientWorld world, Vec3d target) {
 		Vec3d d = target.subtract(p.getEntityPos());
 		if (Math.hypot(d.x, d.z) < 0.25) return false;
@@ -1995,7 +2006,9 @@ public final class BoxGrab {
 	/** Pushed out of reach of the box: walk back to it, a little way only. */
 	private static void walkBack(MinecraftClient client, ClientPlayerEntity p, ClientWorld world, BlockPos to) {
 		Vec3d center = Vec3d.ofCenter(to);
-		if (p.getEyePos().distanceTo(center) > WALK_LIMIT + reach(p) || !walkToward(p, world, Vec3d.ofBottomCenter(to))) {
+		double eyes = p.getEyeY() - p.getY(), reach = reach(p);
+		if (p.getEyePos().distanceTo(center) > WALK_LIMIT + reach(p)
+				|| !walkTo(p, world, Vec3d.ofBottomCenter(to), n -> n.pos().add(0, eyes, 0).distanceTo(center) < reach - 0.5)) {
 			abort(client, tr("left_box", to.toShortString()));
 			return;
 		}
@@ -2063,7 +2076,7 @@ public final class BoxGrab {
 				}
 				// Getting the box may have taken you out of reach of a chest you were already at the edge of.
 				if (distance > reach(p) && canStepBack) {
-					if (!walkToward(p, world, standAt)) {
+					if (!walkTo(p, world, standAt, n -> Math.hypot(n.x() - standAt.x, n.z() - standAt.z) < 0.8 && Math.abs(n.y() - standAt.y) < 1)) {
 						notes.add(tr("not_reopened"));
 						request = withoutContainer(request);
 						go(Step.PUT_BACK);
@@ -2293,7 +2306,7 @@ public final class BoxGrab {
 	private static void arrangeInventory(MinecraftClient client, ClientPlayerEntity p) {
 		ScreenHandler h = p.currentScreenHandler;
 		PlayerInventory inv = p.getInventory();
-		if (h != p.playerScreenHandler && finalPins.keySet().stream().anyMatch(index -> index >= PlayerInventory.MAIN_SIZE)) {
+		if (h != p.playerScreenHandler && finalPins.entrySet().stream().anyMatch(pin -> pin.getKey() >= PlayerInventory.MAIN_SIZE && !ItemStack.areEqual(inv.getStack(pin.getKey()), pin.getValue()))) {
 			// Armour can only be put on in your own inventory, so the container shuts now: it's finished with.
 			if (!ready()) return;
 			p.closeHandledScreen();
@@ -2439,6 +2452,7 @@ public final class BoxGrab {
 		lastGroundTicks = boxOutTick < 0 || boxInHandTick < 0 ? 0 : boxInHandTick - boxOutTick;
 		anyTidy |= request.tidy();
 		queueFailed |= !ok;
+		boxSkipped |= !boxPlaced && !request.box().isEmpty();
 		if (queueFailed) queue.clear();
 		noteTime();
 		standDown(client, p);
