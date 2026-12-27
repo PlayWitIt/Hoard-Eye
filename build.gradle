@@ -62,6 +62,10 @@ loom {
 			} else {
 				programArgs "--username", "GrabTest"
 			}
+			// -PgrabOnly=AK,AE runs those tests alone.
+			// -PgrabFloor=slab puts them all on a floor of bottom slabs.
+			if (project.hasProperty('grabFloor')) vmArgs "-Dhoardeye.grabtest.floor=" + project.property('grabFloor')
+			if (project.hasProperty('grabOnly')) vmArgs "-Dhoardeye.grabtest.only=" + project.property('grabOnly')
 			runDir "run-grab"
 		}
 	}

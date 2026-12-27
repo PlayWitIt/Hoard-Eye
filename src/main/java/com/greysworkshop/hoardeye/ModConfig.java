@@ -88,8 +88,8 @@ public final class ModConfig {
 	public boolean boxPickerSounds = true;
 	/** Don't take a box out with somebody within 8 blocks, or while being hurt. */
 	public boolean boxPickerGuard = true;
-	/** Show what's about to happen and ask, before the box manager does anything. */
-	public boolean boxPickerConfirm = true;
+	/** Ask once more before the box manager does anything. The plan is on screen all along, so it's off unless you want it. */
+	public boolean boxPickerAskFirst = false;
 
 	/** Per-type visibility; types missing from the map are shown. */
 	public Map<ContainerKind, Boolean> containers = new EnumMap<>(ContainerKind.class);
