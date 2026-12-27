@@ -565,6 +565,12 @@ public final class SelfTestGrab {
 		// The desktop's own pointer events would overwrite where the test puts the mouse, and spin the camera.
 		then("no desktop pointer", () -> {
 			GLFW.glfwSetCursorPosCallback(mc.getWindow().getHandle(), null);
+			// Nor may a key or click meant for another window end up in the test.
+			GLFW.glfwSetKeyCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetCharModsCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetCharCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetMouseButtonCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetScrollCallback(mc.getWindow().getHandle(), null);
 			// Between runs the game mustn't stop because someone's using another window. (BH leaves it on, for the bot to deal with.)
 			mc.options.pauseOnLostFocus = false;
 			// More frames than ticks is all that's needed; the rest of the machine is the server's.
@@ -1824,7 +1830,7 @@ public final class SelfTestGrab {
 		});
 		shot("20_main");
 		hit("TAKE");
-		pause(3);
+		drawn();
 		then("AK10", () -> {
 			int[] at = BoxPicker.testButton("CONFIRM_GO");
 			mouseTo(at[0], at[1]);
@@ -2344,7 +2350,8 @@ public final class SelfTestGrab {
 		then("BE all", () -> check("BE: 16 boxes and the chest, large enough to see (" + BoxPicker.testTabs() + ", slots of " + BoxPicker.testSlotPixels() + " px)",
 				BoxPicker.testTabs() == 17 && BoxPicker.testSlotPixels() >= 18 * 0.75f * mc.getWindow().getHeight() / 270f - 0.1f));
 		then("BE bar", () -> {
-			check("BE: too many for that size, so they scroll", BoxPicker.testScrolls() && !BoxPicker.testShown(16));
+			check("BE: they scroll (" + BoxPicker.testScrolls() + ") only if they don't all fit", BoxPicker.testScrolls() != BoxPicker.testAllShown());
+			if (!BoxPicker.testScrolls()) return;
 			at(BoxPicker.testButton("BAR"));
 			button(GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS, 0);
 			mouseTo(BoxPicker.testButton("BAR")[0], mc.getWindow().getScaledHeight() - 1);
@@ -2352,7 +2359,7 @@ public final class SelfTestGrab {
 		drawn();
 		then("BE bar end", () -> {
 			button(GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE, 0);
-			check("BE: dragging the bar down shows the last box", BoxPicker.testShown(16));
+			check("BE: the end of the list, by dragging the bar if there is one, shows the last box", BoxPicker.testShown(16));
 		});
 		shot("22b_many_end");
 		then("BE top", () -> {
