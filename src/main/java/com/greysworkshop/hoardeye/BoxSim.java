@@ -43,8 +43,8 @@ final class BoxSim {
 	}
 
 	/** Why the plan can't work out, as a translation key, or null. Runs it on a copy of the inventory. */
-	static String simulate(PlayerInventory inv, List<BoxGrab.Request> plan) {
-		ItemStack[] slots = copyOf(inv);
+	static String simulate(ItemStack[] start, List<BoxGrab.Request> plan) {
+		ItemStack[] slots = copyAll(start);
 		for (BoxGrab.Request r : plan) {
 			String why = simulateOne(slots, r);
 			if (why != null) return why;
@@ -80,7 +80,7 @@ final class BoxSim {
 		return false;
 	}
 
-	private static ItemStack[] copyAll(ItemStack[] from) {
+	static ItemStack[] copyAll(ItemStack[] from) {
 		ItemStack[] to = new ItemStack[from.length];
 		for (int i = 0; i < to.length; i++) to[i] = from[i].copy();
 		return to;
@@ -166,8 +166,8 @@ final class BoxSim {
 	}
 
 	/** Your inventory as it would be with the plan done: for showing it before anything happens. */
-	static ItemStack[] inventoryAfter(PlayerInventory inv, List<BoxGrab.Request> plan) {
-		ItemStack[] slots = copyOf(inv);
+	static ItemStack[] inventoryAfter(ItemStack[] start, List<BoxGrab.Request> plan) {
+		ItemStack[] slots = copyAll(start);
 		for (BoxGrab.Request r : plan) simulateOne(slots, r);
 		return slots;
 	}
@@ -178,14 +178,5 @@ final class BoxSim {
 		for (int i = 0; i < box.length; i++) box[i].decrement(want[i]);
 		for (ItemStack d : deposits) insert(box, d.copy());
 		return box;
-	}
-
-	/** How many empty slots you'd have with the plan done. */
-	static int freeAfter(PlayerInventory inv, List<BoxGrab.Request> plan) {
-		ItemStack[] slots = copyOf(inv);
-		for (BoxGrab.Request r : plan) simulateOne(slots, r);
-		int n = 0;
-		for (ItemStack s : slots) if (s.isEmpty()) n++;
-		return n;
 	}
 }
