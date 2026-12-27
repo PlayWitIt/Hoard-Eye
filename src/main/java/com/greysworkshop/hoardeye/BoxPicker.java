@@ -52,7 +52,7 @@ public final class BoxPicker {
 	private static final int COLS = 9, SIZE = 27, MAIN = PlayerInventory.MAIN_SIZE;
 	/** Your slots, as the game numbers them: the main inventory, then feet, legs, chest, head and the offhand. */
 	private static final int HEAD = 39, OFFHAND = PlayerInventory.OFF_HAND_SLOT, YOURS = OFFHAND + 1;
-	private static final int CELL = 18, CARD_W = COLS * CELL + 6, CARD_HEAD = 13, GAP = 4, SEARCH_H = 17;
+	private static final int CELL = 18, CARD_W = COLS * CELL + 6, CARD_HEAD = 13, GAP = 4, SEARCH_H = 17, BAR_W = 9;
 	private static final int INV_CELL = 19, SIDE_PAD = 6, SIDE_W = COLS * INV_CELL + SIDE_PAD * 2, SIDE_IN = SIDE_W - SIDE_PAD * 2, SIDE_H = 338;
 	private static final int BUTTON_H = 20, GUARD_RADIUS = 8;
 	/** The space at the bottom of the side panel that isn't the plan. */
@@ -146,9 +146,9 @@ public final class BoxPicker {
 	private static boolean fromInventoryScreen;
 
 	/** The boxes on the left (as much of them as shows), the panel on the right, and how far the boxes are scrolled. */
-	private static int gridX, gridY, gridW, gridH, side, top, bodyH, scrollY, maxScroll;
-	/** Drawn at this much of the GUI scale: the largest whole number of pixels at which every box is on screen. */
-	private static float fit = 1;
+	private static int gridX, gridY, gridW, gridH, side, top, bodyH, scrollY, maxScroll, viewH;
+	/** The panel is drawn at this much of the GUI scale, and the boxes at {@code zoom} times that. Scrolling is in the boxes' units. */
+	private static float fit = 1, zoom = 1;
 	private static final List<Hit> hits = new ArrayList<>();
 	/** Your inventory as you've arranged it on screen, the slots you put something in by hand, and what you're holding. */
 	private static ItemStack[] virtualInv = new ItemStack[0];
@@ -166,7 +166,7 @@ public final class BoxPicker {
 	private static final java.util.ArrayDeque<Undo> undo = new java.util.ArrayDeque<>();
 	/** The last look before anything happens. */
 	private static boolean confirming;
-	private static boolean painting, paintOn, draggingSpeed;
+	private static boolean painting, paintOn, draggingSpeed, draggingBar;
 	private static int lastPainted = -1;
 
 	/** The cell the amount bar and typed numbers act on: a box cell, or one of yours. */
@@ -207,7 +207,7 @@ public final class BoxPicker {
 			remembered = new ArrayList<>(entries);
 		}
 		screen = null;
-		painting = draggingSpeed = carrying = shiftPainting = confirming = false;
+		painting = draggingSpeed = draggingBar = carrying = shiftPainting = confirming = false;
 		focus = Focus.NONE;
 		ModConfig.save();
 	}
@@ -417,47 +417,79 @@ public final class BoxPicker {
 	// ---- Layout ----
 
 	/**
-	 * Everything on screen at once. From your GUI scale down, one whole pixel at a time so it stays sharp, to the first
-	 * size at which every box fits; no smaller than can be read, and only then do the boxes scroll.
+	 * The panel is as large as the window's height allows. The boxes have a size of their own: the largest at which they
+	 * all fit in the rest of the window, but never too small to see easily; then they scroll instead.
 	 */
 	private static void layout(int screenWidth, int screenHeight) {
 		int scale = Math.max(1, MinecraftClient.getInstance().getWindow().getScaleFactor());
-		int smallest = Math.min(scale, Math.max(1, screenHeight * scale / 540));
-		int cols = 0, w = 0, h = 0;
-		for (int k = scale; k >= smallest; k--) {
-			int kw = screenWidth * scale / k, kh = screenHeight * scale / k, kc = (kw - SIDE_W - GAP * 2) / (CARD_W + GAP);
-			if (kc < 1 || kh < SIDE_H + GAP * 2) continue;
-			cols = kc;
-			w = kw;
-			h = kh;
-			fit = k / (float) scale;
-			if (pack(cols) <= h - GAP * 2 - SEARCH_H) break;
+		int realW = screenWidth * scale, realH = screenHeight * scale;
+		// In real pixels, and from the window rather than the GUI scale: a small GUI scale shouldn't leave the screen empty.
+		float ideal = realH / 270f, least = ideal * 0.75f, most = ideal * 1.5f;
+		int k = Math.max(1, realH / (SIDE_H + GAP * 2));
+		while (k > 1 && realW - (SIDE_W + GAP * 3 + BAR_W) * k < CARD_W * least) k--;
+		fit = k / (float) scale;
+		// A tiny window: shrink to fit it, sharp or not.
+		if (realH / k < SIDE_H + GAP * 2 || realW / k < SIDE_W + CARD_W + GAP * 3 + BAR_W) {
+			fit = Math.min(screenWidth / (float) (SIDE_W + CARD_W + GAP * 3 + BAR_W), screenHeight / (float) (SIDE_H + GAP * 2));
 		}
-		if (cols == 0) {
-			// A tiny window: shrink to fit it, sharp or not.
-			fit = Math.min(1f, Math.min(screenWidth / (float) (SIDE_W + CARD_W + GAP * 3), screenHeight / (float) (SIDE_H + GAP * 2)));
-			w = (int) (screenWidth / fit);
-			h = (int) (screenHeight / fit);
-			cols = Math.max(1, (w - SIDE_W - GAP * 2) / (CARD_W + GAP));
+		int w = (int) (screenWidth / fit), h = (int) (screenHeight / fit);
+		int roomW = w - SIDE_W - GAP * 3, roomH = h - GAP * 2 - SEARCH_H;
+		float real = fit * scale;
+		// A full bundle opens over the boxes, eight rows of it, and has to fit there too.
+		float cap = Math.min(most / real, Math.min(roomH, SIDE_H + 100 - SEARCH_H) / (float) (8 * CELL + 24));
+
+		int cols = 1;
+		zoom = 0;
+		for (int c = 1; c <= Math.max(1, entries.size()); c++) {
+			float z = Math.min(cap, Math.min(roomW / (float) cardsWidth(c), roomH / (float) Math.max(1, pack(c, false))));
+			if (z > zoom) {
+				zoom = z;
+				cols = c;
+			}
 		}
-		int all = pack(cols), shown = Math.min(cols, entries.size());
-		bodyH = Math.min(h - GAP * 2, Math.max(SIDE_H + 100, all + SEARCH_H));
+		if (zoom < Math.min(cap, least / real)) {
+			roomW -= BAR_W;
+			cols = 1;
+			while (cols < entries.size() && roomW / (float) cardsWidth(cols + 1) >= least / real) cols++;
+			zoom = Math.min(cap, roomW / (float) cardsWidth(cols));
+		}
+		// Whole pixels are sharpest: worth it when it costs next to nothing.
+		float pixels = zoom * real, whole = (float) Math.floor(pixels);
+		if (whole >= 1 && pixels - whole <= pixels * 0.08f) zoom = whole / real;
+
+		int all = pack(cols, true);
+		bodyH = Math.min(h - GAP * 2, Math.max(SIDE_H + 100, (int) Math.ceil(all * zoom) + SEARCH_H));
 		top = (h - bodyH) / 2;
-		gridW = shown * (CARD_W + GAP) - GAP;
-		gridX = Math.max(GAP, (w - gridW - GAP - SIDE_W) / 2);
-		side = gridX + gridW + GAP;
 		gridY = top + SEARCH_H;
 		gridH = bodyH - SEARCH_H;
-		maxScroll = Math.max(0, all - gridH);
+		viewH = (int) (gridH / zoom + 0.01f);
+		maxScroll = Math.max(0, all - viewH);
 		scrollY = Math.max(0, Math.min(maxScroll, scrollY));
+		gridW = (int) (cardsWidth(cols) * zoom + 0.01f);
+		int bar = maxScroll > 0 ? BAR_W : 0;
+		gridX = Math.max(GAP, (w - gridW - bar - GAP - SIDE_W) / 2);
+		side = gridX + gridW + bar + GAP;
 	}
 
-	/** Deals the cards out, each to the shortest column, those the search finds something in first. Returns the height. */
-	private static int pack(int cols) {
+	private static int cardsWidth(int cols) {
+		return cols * (CARD_W + GAP) - GAP;
+	}
+
+	/** From the panel's coordinates to the cards' own, which start at the corner of the grid. */
+	private static double cardsX(double x) {
+		return (x - gridX) / zoom;
+	}
+
+	private static double cardsY(double y) {
+		return (y - gridY) / zoom;
+	}
+
+	/** Deals the cards out, each to the shortest column, those the search finds something in first if asked. Returns the height. */
+	private static int pack(int cols, boolean foundFirst) {
 		int[] heights = new int[cols];
 		for (int pass = 0; pass < 2; pass++) {
 			for (Entry e : entries) {
-				if ((search.isEmpty() || e.found > 0) != (pass == 0)) continue;
+				if ((!foundFirst || search.isEmpty() || e.found > 0) != (pass == 0)) continue;
 				int to = 0;
 				for (int c = 1; c < cols; c++) if (heights[c] < heights[to]) to = c;
 				e.x = to * (CARD_W + GAP);
@@ -470,15 +502,15 @@ public final class BoxPicker {
 
 	private static void reveal(Entry e) {
 		if (e.y < scrollY) scrollY = e.y;
-		else if (e.y + e.height() > scrollY + gridH) scrollY = Math.min(maxScroll, e.y + e.height() - gridH);
+		else if (e.y + e.height() > scrollY + viewH) scrollY = Math.min(maxScroll, e.y + e.height() - viewH);
 	}
 
 	private static int cardX(Entry e) {
-		return gridX + e.x;
+		return e.x;
 	}
 
 	private static int cardY(Entry e) {
-		return gridY + e.y - scrollY;
+		return e.y - scrollY;
 	}
 
 	private static int cellX(Entry e, int i) {
@@ -494,11 +526,11 @@ public final class BoxPicker {
 	}
 
 	private static int bundleX() {
-		return gridX + (gridW - CARD_W) / 2;
+		return ((int) (gridW / zoom) - CARD_W) / 2;
 	}
 
 	private static int bundleY() {
-		return Math.max(gridY, gridY + (gridH - bundleRows() * CELL - 20) / 2);
+		return Math.max(0, (viewH - bundleRows() * CELL - 20) / 2);
 	}
 
 	private static int bundleCellX(int i) {
@@ -510,7 +542,9 @@ public final class BoxPicker {
 	}
 
 	private static int bundleCellAt(double x, double y) {
-		if (bundleView == null) return -1;
+		if (bundleView == null || !overGrid(x, y)) return -1;
+		x = cardsX(x);
+		y = cardsY(y);
 		for (int i = 0; i < bundleView.contents.size(); i++) if (within(x, y, bundleCellX(i), bundleCellY(i), CELL)) return i;
 		return -1;
 	}
@@ -525,6 +559,8 @@ public final class BoxPicker {
 
 	private static Entry cardAt(double x, double y) {
 		if (bundleView != null || !overGrid(x, y)) return null;
+		x = cardsX(x);
+		y = cardsY(y);
 		for (Entry e : entries) if (x >= cardX(e) && x < cardX(e) + CARD_W && y >= cardY(e) && y < cardY(e) + e.height()) return e;
 		return null;
 	}
@@ -533,7 +569,7 @@ public final class BoxPicker {
 		for (int i = 0; i < YOURS; i++) if (within(x, y, invX(i), invY(i), INV_CELL)) return new Cell(null, i);
 		Entry e = cardAt(x, y);
 		if (e == null) return null;
-		int col = (int) Math.floor((x - cardX(e) - 3) / CELL), row = (int) Math.floor((y - cardY(e) - CARD_HEAD) / CELL), i = row * COLS + col;
+		int col = (int) Math.floor((cardsX(x) - cardX(e) - 3) / CELL), row = (int) Math.floor((cardsY(y) - cardY(e) - CARD_HEAD) / CELL), i = row * COLS + col;
 		return col >= 0 && col < COLS && row >= 0 && i < e.contents.size() ? new Cell(e, i) : null;
 	}
 
@@ -1231,6 +1267,7 @@ public final class BoxPicker {
 		int realX = (int) mouseX(client), realY = (int) mouseY(client);
 		if (System.currentTimeMillis() >= checkAt) checkSpot(client);
 		if (draggingSpeed) setSpeedFromMouse(realX);
+		if (draggingBar) setScrollFromMouse(mouseY(client));
 		if (!typed.isEmpty() && System.currentTimeMillis() - typedAt > TYPE_WINDOW_MS) typed = "";
 
 		hits.clear();
@@ -1311,22 +1348,25 @@ public final class BoxPicker {
 	}
 
 	private static void drawCards(DrawContext context, TextRenderer font, Cell hovered, int mouseX, int mouseY) {
+		boolean over = overGrid(mouseX, mouseY);
+		int firstHit = hits.size();
 		context.enableScissor(gridX - 1, gridY, gridX + gridW + 1, gridY + gridH);
+		beginCards(context);
 		// What the search doesn't find is dimmed in one go at the end: a layer for each slot would be slow.
 		List<int[]> dim = new ArrayList<>();
-		int overX = overGrid(mouseX, mouseY) ? mouseX : -9999;
+		int overX = over ? (int) Math.floor(cardsX(mouseX)) : -9999, overY = over ? (int) Math.floor(cardsY(mouseY)) : -9999;
 		for (int n = 0; n < entries.size(); n++) {
 			Entry e = entries.get(n);
 			int x = cardX(e), y = cardY(e), h = e.height();
-			if (y + h <= gridY || y >= gridY + gridH) continue;
+			if (y + h <= 0 || y > viewH) continue;
 			boolean on = n == current;
 			context.fill(x, y, x + CARD_W, y + h, BG);
 			context.fill(x + 1, y + 1, x + CARD_W - 1, y + CARD_HEAD - 1, on ? 0xFF2F3A4A : SECTION);
 			context.drawStrokedRectangle(x, y, CARD_W, h, on ? EDGE : 0xFF44444F);
 			hits.add(new Hit("TAB" + n, x, y, CARD_W, CARD_HEAD));
 			int sortW = font.getWidth(tr("tidy")) + 6, allW = font.getWidth(tr("all")) + 6, right = x + CARD_W - 2;
-			button(context, font, "TIDY" + n, right - sortW, y + 2, sortW, 10, (e.tidy ? "§b" : "") + tr("tidy"), true, false, overX, mouseY);
-			button(context, font, "ALL" + n, right - sortW - allW - 1, y + 2, allW, 10, tr("all"), true, false, overX, mouseY);
+			button(context, font, "TIDY" + n, right - sortW, y + 2, sortW, 10, (e.tidy ? "§b" : "") + tr("tidy"), true, false, overX, overY);
+			button(context, font, "ALL" + n, right - sortW - allW - 1, y + 2, allW, 10, tr("all"), true, false, overX, overY);
 			int textX = x + 4, room = right - sortW - allW - 5 - textX;
 			if (!e.loose) {
 				context.getMatrices().pushMatrix();
@@ -1341,7 +1381,7 @@ public final class BoxPicker {
 			context.drawTextWithShadow(font, font.trimToWidth(name, room), textX, y + 3, e.planned() ? 0xFF80E8FF : on ? TEXT : MUTED);
 			for (int i = 0; i < e.contents.size(); i++) {
 				int cx = cellX(e, i), cy = cellY(e, i);
-				if (cy + CELL <= gridY || cy >= gridY + gridH) continue;
+				if (cy + CELL <= 0 || cy > viewH) continue;
 				boolean typing = on && i == selected && !selectedIsInventory && !typed.isEmpty() && bundleView == null;
 				Entry inner = e.bundles.get(i);
 				String count = inner != null && inner.picked() > 0 ? "§b" + inner.picked() : null;
@@ -1353,11 +1393,33 @@ public final class BoxPicker {
 			context.createNewRootLayer();
 			for (int[] d : dim) context.fill(d[0], d[1], d[0] + d[2], d[1] + d[2], DIM);
 		}
+		context.getMatrices().popMatrix();
 		context.disableScissor();
+		placeHits(firstHit);
 		if (maxScroll > 0) {
-			int knob = Math.max(12, gridH * gridH / (gridH + maxScroll)), at = gridY + (gridH - knob) * scrollY / maxScroll;
-			context.fill(gridX + gridW + 1, gridY, gridX + gridW + 3, gridY + gridH, SECTION);
-			context.fill(gridX + gridW + 1, at, gridX + gridW + 3, at + knob, EDGE);
+			int x = gridX + gridW + 2, knob = knobH(), at = gridY + (gridH - knob) * scrollY / maxScroll;
+			boolean on = draggingBar || mouseX >= x && mouseX < x + BAR_W - 1 && mouseY >= gridY && mouseY < gridY + gridH;
+			context.fill(x, gridY, x + BAR_W - 2, gridY + gridH, SECTION);
+			context.fill(x, at, x + BAR_W - 2, at + knob, on ? 0xFFFFFFFF : EDGE);
+			hits.add(new Hit("BAR", x, gridY, BAR_W - 1, gridH));
+		}
+	}
+
+	private static void beginCards(DrawContext context) {
+		context.getMatrices().pushMatrix();
+		context.getMatrices().translate(gridX, gridY);
+		context.getMatrices().scale(zoom, zoom);
+	}
+
+	/** Buttons drawn among the cards, from there on: to the panel's coordinates, and only as much of them as shows. */
+	private static void placeHits(int from) {
+		List<Hit> drawn = new ArrayList<>(hits.subList(from, hits.size()));
+		hits.subList(from, hits.size()).clear();
+		for (Hit h : drawn) {
+			int x = gridX + Math.round(h.x * zoom), y = gridY + Math.round(h.y * zoom);
+			int right = Math.min(gridX + gridW, gridX + Math.round((h.x + h.w) * zoom)), bottom = Math.min(gridY + gridH, gridY + Math.round((h.y + h.h) * zoom));
+			y = Math.max(gridY, y);
+			if (right > x && bottom > y) hits.add(new Hit(h.id, x, y, right - x, bottom - y));
 		}
 	}
 
@@ -1365,6 +1427,11 @@ public final class BoxPicker {
 	private static void drawBundle(DrawContext context, TextRenderer font, int hovered, int mouseX, int mouseY) {
 		context.createNewRootLayer();
 		context.fill(gridX - 1, gridY, gridX + gridW + 1, gridY + gridH, 0xA0000000);
+		int firstHit = hits.size();
+		boolean over = overGrid(mouseX, mouseY);
+		mouseX = over ? (int) Math.floor(cardsX(mouseX)) : -9999;
+		mouseY = over ? (int) Math.floor(cardsY(mouseY)) : -9999;
+		beginCards(context);
 		int x = bundleX(), y = bundleY();
 		panel(context, x, y, CARD_W, bundleRows() * CELL + 20);
 		button(context, font, "BACK", x + 3, y + 3, 30, 12, tr("back"), true, false, mouseX, mouseY);
@@ -1376,6 +1443,8 @@ public final class BoxPicker {
 			int want = bundleView.want[i];
 			drawSlot(context, font, stack, want > 0 && want != stack.getCount() ? "§b" + want : null, want > 0, i == hovered, bundleCellX(i), bundleCellY(i), CELL - 1, i == selected && !selectedIsInventory);
 		}
+		context.getMatrices().popMatrix();
+		placeHits(firstHit);
 	}
 
 	/** You, and everything you can do: always there, always in the same place. */
@@ -2002,6 +2071,16 @@ public final class BoxPicker {
 		note = full ? tr("no_room_box") : "";
 	}
 
+	private static int knobH() {
+		return Math.max(16, gridH * viewH / (viewH + maxScroll));
+	}
+
+	private static void setScrollFromMouse(double mouseY) {
+		if (maxScroll == 0) return;
+		double f = (mouseY - gridY - knobH() / 2.0) / (gridH - knobH());
+		scrollY = (int) Math.round(Math.max(0, Math.min(1, f)) * maxScroll);
+	}
+
 	private static void setSpeedFromMouse(double mouseX) {
 		int x = side + SIDE_PAD, w = SIDE_IN;
 		double f = Math.max(0, Math.min(1, (mouseX - x) / w));
@@ -2241,6 +2320,7 @@ public final class BoxPicker {
 			case "ASK" -> c.boxPickerAskFirst = !c.boxPickerAskFirst;
 			case "INSTANT" -> c.boxPickerInstant = !c.boxPickerInstant;
 			case "GUARD" -> c.boxPickerGuard = !c.boxPickerGuard;
+			case "BAR" -> draggingBar = true;
 			case "SPEED" -> {
 				draggingSpeed = true;
 				setSpeedFromMouse(mouseX);
@@ -2269,7 +2349,7 @@ public final class BoxPicker {
 			if (Math.hypot(x - pressX, y - pressY) > DRAG_START && !cursor.isEmpty()) dropHere(x, y);
 		}
 		painting = false;
-		draggingSpeed = false;
+		draggingSpeed = draggingBar = false;
 		lastPainted = -1;
 	}
 
@@ -2372,7 +2452,7 @@ public final class BoxPicker {
 			switchTab((current + (shift ? entries.size() - 1 : 1)) % entries.size());
 			reveal(top());
 		} else if (code == GLFW.GLFW_KEY_PAGE_UP || code == GLFW.GLFW_KEY_PAGE_DOWN) {
-			scrollY = Math.max(0, Math.min(maxScroll, scrollY + (code == GLFW.GLFW_KEY_PAGE_UP ? -gridH : gridH)));
+			scrollY = Math.max(0, Math.min(maxScroll, scrollY + (code == GLFW.GLFW_KEY_PAGE_UP ? -viewH : viewH)));
 		} else if (MinecraftClient.getInstance().options.swapHandsKey.matchesKey(key)) {
 			wear(true);
 		} else if (code == GLFW.GLFW_KEY_W) {
@@ -2456,15 +2536,40 @@ public final class BoxPicker {
 	}
 
 	static int[] testCell(int i) {
-		return bundleView != null ? pixel(bundleCellX(i) + CELL / 2, bundleCellY(i) + CELL / 2) : testCellIn(current, i);
+		return bundleView != null ? cardPixel(bundleCellX(i) + CELL / 2, bundleCellY(i) + CELL / 2) : testCellIn(current, i);
 	}
 
 	static int[] testCellIn(int n, int i) {
-		return pixel(cellX(entries.get(n), i) + CELL / 2, cellY(entries.get(n), i) + CELL / 2);
+		return cardPixel(cellX(entries.get(n), i) + CELL / 2, cellY(entries.get(n), i) + CELL / 2);
 	}
 
 	static int[] testInv(int i) {
 		return pixel(invX(i) + INV_CELL / 2, invY(i) + INV_CELL / 2);
+	}
+
+	private static int[] cardPixel(int x, int y) {
+		return new int[]{(int) ((gridX + x * zoom) * fit), (int) ((gridY + y * zoom) * fit)};
+	}
+
+	/** How large a slot in a box is, in the window's own pixels. */
+	static float testSlotPixels() {
+		return CELL * zoom * fit * MinecraftClient.getInstance().getWindow().getScaleFactor();
+	}
+
+	/** How much of the room beside the panel the cards take up, the wider way: 1 is all of it. */
+	static float testFilled() {
+		int tall = 0;
+		for (Entry e : entries) tall = Math.max(tall, e.y + e.height());
+		return Math.max(gridW * fit / (screen.width - (SIDE_W + GAP * 3) * fit), tall * zoom * fit / (screen.height - (GAP * 2 + SEARCH_H) * fit));
+	}
+
+	static boolean testScrolls() {
+		return maxScroll > 0;
+	}
+
+	static boolean testShown(int n) {
+		Entry e = entries.get(n);
+		return cardY(e) >= 0 && cardY(e) + e.height() <= viewH;
 	}
 
 	private static int[] pixel(int x, int y) {
@@ -2475,7 +2580,7 @@ public final class BoxPicker {
 	static boolean testAllShown() {
 		if (maxScroll > 0) return false;
 		for (Entry a : entries) {
-			if (a.y + a.height() > gridH || a.x + CARD_W > gridW) return false;
+			if (a.y + a.height() > viewH || (a.x + CARD_W) * zoom > gridW + 1) return false;
 			for (Entry b : entries) if (a != b && a.x < b.x + CARD_W && b.x < a.x + CARD_W && a.y < b.y + b.height() && b.y < a.y + a.height()) return false;
 		}
 		return gridX >= 0 && gridX + gridW < side;

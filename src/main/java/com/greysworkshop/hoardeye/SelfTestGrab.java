@@ -1123,6 +1123,7 @@ public final class SelfTestGrab {
 		pick();
 		openChest();
 		openPickerOn(5);
+		then("Q size", () -> check("Q: a few boxes fill the space there is (" + BoxPicker.testFilled() + ", slots of " + BoxPicker.testSlotPixels() + " px)", BoxPicker.testFilled() > 0.85f && BoxPicker.testAllShown()));
 		then("Q0", () -> check("Q: a tab for the loose items and each box (" + BoxPicker.testTabs() + ")", BoxPicker.testTabs() == 3 && !BoxPicker.testIsLoose()));
 		shot("7_manager");
 		clickCell(9, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
@@ -2337,7 +2338,25 @@ public final class SelfTestGrab {
 		});
 		pause(40);
 		then("BE speed", () -> log("BE: " + BoxPicker.testDrawTime / 1000 / Math.max(1, BoxPicker.testFrames - frameMark) + " us a frame over " + (BoxPicker.testFrames - frameMark) + " frames, slowest look for a spot " + BoxPicker.slowestCheck + " ms"));
-		then("BE all", () -> check("BE: 16 boxes and the chest, all at once (" + BoxPicker.testTabs() + ")", BoxPicker.testTabs() == 17 && BoxPicker.testAllShown()));
+		then("BE all", () -> check("BE: 16 boxes and the chest, large enough to see (" + BoxPicker.testTabs() + ", slots of " + BoxPicker.testSlotPixels() + " px)",
+				BoxPicker.testTabs() == 17 && BoxPicker.testSlotPixels() >= 18 * 0.75f * mc.getWindow().getHeight() / 270f - 0.1f));
+		then("BE bar", () -> {
+			check("BE: too many for that size, so they scroll", BoxPicker.testScrolls() && !BoxPicker.testShown(16));
+			at(BoxPicker.testButton("BAR"));
+			button(GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS, 0);
+			mouseTo(BoxPicker.testButton("BAR")[0], mc.getWindow().getScaledHeight() - 1);
+		});
+		drawn();
+		then("BE bar end", () -> {
+			button(GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE, 0);
+			check("BE: dragging the bar down shows the last box", BoxPicker.testShown(16));
+		});
+		shot("22b_many_end");
+		then("BE top", () -> {
+			for (int i = 0; i < 10; i++) key(GLFW.GLFW_KEY_PAGE_UP);
+		});
+		drawn();
+		then("BE top seen", () -> check("BE: Page Up goes back to the first", BoxPicker.testShown(0)));
 		drag(() -> BoxPicker.testCellIn(1, 0), () -> BoxPicker.testInv(22), GLFW.GLFW_MOUSE_BUTTON_LEFT);
 		drop(GLFW.GLFW_MOUSE_BUTTON_LEFT);
 		then("BE type", () -> {
