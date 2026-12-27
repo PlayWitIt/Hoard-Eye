@@ -84,6 +84,12 @@ public final class SelfTestGrab {
 	private static volatile Vec3d throwDrop;
 	/** Self-test: the server refuses this many right-clicks on a placed shulker box, as an anti-cheat might. */
 	private static volatile int refuseOpens, refusedOpens;
+	/** Self-test: the server shuts the box's (or the chest's) screen by itself this many times, so many of its ticks after it opened. */
+	private static volatile int shutBoxes, shutChests, shutAfter, shutCount;
+	/** Only while the bot is moving things, at its slowest, so it's sure to be in the middle of them. */
+	private static volatile boolean shutMidMoves;
+	private static int openFor, openSync;
+	private static int bestFps, sinceBest;
 	private static final MinecraftClient mc = MinecraftClient.getInstance();
 
 	private SelfTestGrab() {}
@@ -116,6 +122,10 @@ public final class SelfTestGrab {
 
 	private static void tick() {
 		if (stopping || mc.player == null || mc.world == null) return;
+		if (dangerUntil > 0 && BoxGrab.running() && BoxGrab.step().name().equals("PLACE") && ++dangerUntil > 25) {
+			BoxGrab.testGuardTrip = false;
+			dangerUntil = 0;
+		}
 		if (sleep > 0) {
 			sleep--;
 			return;
@@ -166,16 +176,44 @@ public final class SelfTestGrab {
 		add(new Step(label, ready, timeout, () -> {}));
 	}
 
+	/** At least this long, and until whatever was asked of the server before has happened and the client has heard. */
 	private static void pause(int ticks) {
-		add(new Step("pause", () -> true, 0, () -> sleep = ticks));
+		add(new Step("the server to catch up", SelfTestGrab::settled, 1200, () -> sleep = ticks));
 	}
+
+	/** Commands went out since the last time everything had settled; and how far waiting for that has got. */
+	private static boolean unsettled;
+	private static volatile int commandsDoneAt = -1;
+	private static ServerSync.Barrier settling;
+
+	/** Not while the bot runs: then the test is about what happens meanwhile. */
+	private static boolean settled() {
+		if (!unsettled || BoxGrab.running() || mc.player == null) return true;
+		var server = mc.getServer();
+		if (settling == null) {
+			// What changed in the world goes out at the end of the server's tick, so two of those first.
+			if (server != null && (commandsDoneAt < 0 || server.getTicks() < commandsDoneAt + 2)) return false;
+			settling = ServerSync.barrier(mc.player, false);
+		}
+		if (!settling.answered()) return false;
+		settling = null;
+		unsettled = false;
+		return true;
+	}
+
+	private static volatile int commandsSent;
 
 	private static void cmd(String command) {
 		if (mc.getServer() != null) {
 			var server = mc.getServer();
+			unsettled = true;
+			settling = null;
+			commandsDoneAt = -1;
+			int number = ++commandsSent;
 			server.execute(() -> {
 				var player = server.getPlayerManager().getPlayerList().get(0);
 				server.getCommandManager().parseAndExecute(player.getCommandSource().withSilent(), command);
+				if (number == commandsSent) commandsDoneAt = server.getTicks();
 			});
 		} else {
 			mc.player.networkHandler.sendChatCommand(command);
@@ -205,6 +243,7 @@ public final class SelfTestGrab {
 			cmd("difficulty peaceful");
 			cmd("time set day");
 			cmd("kill @e[type=item]");
+			cmd("effect clear @s");
 			cmd("clear @s");
 			cmd("item replace entity @s weapon.offhand with air");
 			for (int i = 0; i < 27; i++) cmd("item replace entity @s enderchest." + i + " with air");
@@ -218,6 +257,7 @@ public final class SelfTestGrab {
 			cmd("tp @s " + (x + 0.5) + " " + (SLABS ? y - 0.5 : y) + " " + (z + 0.5) + " 30 10");
 			cmd("setblock " + chest.getX() + " " + chest.getY() + " " + chest.getZ() + " chest");
 		});
+		pause(1);
 		waitFor("clean start", 100, () -> mc.world.getBlockState(chest).getBlock() == net.minecraft.block.Blocks.CHEST
 				&& mc.player.getInventory().isEmpty() && mc.player.squaredDistanceTo(standing()) < 0.1);
 		then("state", () -> {
@@ -294,6 +334,98 @@ public final class SelfTestGrab {
 		});
 		checkWorldClean(name);
 	}
+
+	/** Everything out of the box in slot 5 (or, loose, out of the chest), with something going wrong on the way. */
+	private static void hiccupRun(String name, Runnable trouble, boolean box, Runnable then) {
+		reset();
+		if (box) boxInChest(5);
+		else then(name + " loose", () -> {
+			String[] what = {"iron_ingot", "coal", "bread", "arrow", "string", "bone"};
+			for (int i = 0; i < what.length; i++) cmd("item replace block " + chestAt() + " container." + i + " with " + what[i] + " 20");
+			// The picker is opened on a box; this one stays where it is.
+			cmd("item replace block " + chestAt() + " container.20 with " + KIT);
+		});
+		pause(5);
+		pick();
+		openChest();
+		openPickerOn(box ? 5 : 20);
+		if (box) hit("ALL");
+		else {
+			hit("TAB0");
+			for (int i = 0; i < 6; i++) clickCell(i, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+			pause(2);
+		}
+		then(name + " trouble", () -> {
+			shutCount = 0;
+			trouble.run();
+			if (BoxGrab.testGuardTrip) dangerUntil = 1;
+		});
+		pause(3);
+		pressEnterAndWait();
+		then(name + " results", () -> {
+			shutBoxes = shutChests = refuseOpens = 0;
+			shutMidMoves = false;
+			ModConfig.INSTANCE.boxPickerSpeed = 200;
+			BoxGrab.testGuardTrip = false;
+			dangerUntil = 0;
+			check(name + ": done, with nothing to say about it: " + BoxGrab.lastMessage, BoxGrab.lastOk);
+			if (box) {
+				check(name + ": everything came out, once", count(Items.TOTEM_OF_UNDYING) == 2 && count(Items.ENDER_PEARL) == 16 && count(Items.GOLDEN_APPLE) == 64
+						&& count(Items.NETHERITE_SWORD) == 1 && count(Items.FIREWORK_ROCKET) == 64);
+				ItemStack home = mc.player.currentScreenHandler.slots.get(5).getStack();
+				check(name + ": the empty box is back in its slot", home.isOf(Items.RED_SHULKER_BOX) && contentsOf(home).stream().allMatch(ItemStack::isEmpty));
+			} else {
+				check(name + ": everything came out, once", count(Items.IRON_INGOT) == 20 && count(Items.COAL) == 20 && count(Items.BREAD) == 20
+						&& count(Items.ARROW) == 20 && count(Items.STRING) == 20 && count(Items.BONE) == 20);
+			}
+			then.run();
+		});
+		checkWorldClean(name);
+	}
+
+	/** Things going into the box, which is shut half way: all of it goes in, once. */
+	private static void storeHiccup() {
+		String name = "BL putting in";
+		String[] what = {"iron_ingot", "coal", "bread", "arrow", "string", "bone"};
+		reset();
+		boxInChest(5);
+		pick();
+		then(name + " give", () -> {
+			for (int i = 0; i < what.length; i++) cmd("item replace entity @s inventory." + i + " with " + what[i] + " 20");
+		});
+		pause(5);
+		openChest();
+		openPickerOn(5);
+		for (int i = 0; i < what.length; i++) clickInv(9 + i, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+		then(name + " trouble", () -> {
+			shutCount = 0;
+			shutAfter = 5;
+			shutMidMoves = true;
+			ModConfig.INSTANCE.boxPickerSpeed = 50;
+			shutBoxes = 2;
+		});
+		pause(2);
+		pressEnterAndWait();
+		then(name + " results", () -> {
+			shutBoxes = 0;
+			shutMidMoves = false;
+			ModConfig.INSTANCE.boxPickerSpeed = 200;
+			check(name + ": done, with nothing to say about it: " + BoxGrab.lastMessage, BoxGrab.lastOk);
+			check(name + ": shut in the middle, twice (" + shutCount + ", " + BoxGrab.lastResumes + ")", shutCount == 2 && BoxGrab.lastResumes == 2);
+			ItemStack home = mc.player.currentScreenHandler.slots.get(5).getStack();
+			boolean all = home.isOf(Items.RED_SHULKER_BOX);
+			for (String id : what) {
+				Item item = net.minecraft.registry.Registries.ITEM.get(net.minecraft.util.Identifier.ofVanilla(id));
+				int in = contentsOf(home).stream().filter(x -> x.isOf(item)).mapToInt(ItemStack::getCount).sum();
+				all &= in == 20 && count(item) == 0;
+			}
+			check(name + ": twenty of each in the box, none left on you", all);
+		});
+		checkWorldClean(name);
+	}
+
+	/** Self-test: danger is about until the bot has been holding off for a second. */
+	private static int dangerUntil;
 
 	/** Press here, move there a frame or two, let go: through the game's real mouse handler. */
 	private static void drag(java.util.function.Supplier<int[]> from, java.util.function.Supplier<int[]> to, int mouseButton) {
@@ -583,13 +715,39 @@ public final class SelfTestGrab {
 		});
 		// Just started, the game manages a frame or two a second, and every answer from the server waits for a frame: how
 		// long a run takes would say nothing about the bot. Until it has kept pace with the ticks for three seconds.
+		// A machine that never gets to 20 has settled once the rate has stopped climbing for ten: the checks of how long
+		// things take allow for it, by how long the server's answers take there.
 		steps.add(new Step("a steady frame rate", () -> {
-			steady = mc.getCurrentFps() >= 20 ? steady + 1 : 0;
-			return steady >= 60;
+			int fps = mc.getCurrentFps();
+			steady = fps >= 20 ? steady + 1 : 0;
+			if (fps > bestFps) {
+				bestFps = fps;
+				sinceBest = 0;
+			}
+			return steady >= 60 || ++sinceBest >= 200 && bestFps >= 3;
 		}, 3600, () -> log("steady at " + mc.getCurrentFps() + " frames a second")));
 		then("server watch", () -> {
 			if (remote) return;
 			net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_WORLD_TICK.register(world -> {
+				if (BoxGrab.running() && (shutBoxes > 0 || shutChests > 0)) {
+					var who = world.getServer().getPlayerManager().getPlayerList().get(0);
+					var open = who.currentScreenHandler;
+					boolean box = open instanceof net.minecraft.screen.ShulkerBoxScreenHandler;
+					if (open == who.playerScreenHandler || (box ? shutBoxes : shutChests) <= 0) {
+						openFor = 0;
+					} else {
+						if (open.syncId != openSync) openFor = 0;
+						openSync = open.syncId;
+						if (shutMidMoves && !BoxGrab.movingThings()) openFor = 0;
+						else if (++openFor > shutAfter) {
+							if (box) shutBoxes--;
+							else shutChests--;
+							shutCount++;
+							openFor = 0;
+							who.closeHandledScreen();
+						}
+					}
+				}
 				BlockPos at = BoxGrab.spot();
 				if (at != null && BoxGrab.running() && world.getBlockState(at).getBlock() instanceof ShulkerBoxBlock) {
 					serverBlockTicks++;
@@ -729,9 +887,14 @@ public final class SelfTestGrab {
 		then("B results", () -> {
 			check("B: success: " + BoxGrab.lastMessage, BoxGrab.lastOk);
 			// Instant no longer skips confirmations: every step waits for one answer, each only as long as the server takes.
-			check("B: fast with a good pickaxe (" + BoxGrab.lastBoxOutTicks + " ticks out of the chest)", BoxGrab.lastBoxOutTicks < (remote ? 80 : 45));
-			if (!remote) check("B: the box stood as a block only for its confirmed steps (" + serverBlockTicks + " server ticks)", serverBlockTicks <= 14);
-			check("B: on the ground barely longer than the break and the server's pickup delay (" + BoxGrab.lastGroundTicks + ")", BoxGrab.lastGroundTicks <= (remote ? 60 : 32));
+			// So on a machine where an answer takes longer than the five ticks it usually does, each of those waits may too.
+			// And an answer is only seen when the next frame begins: below 20 a second that's ticks later.
+			int fps = Math.max(1, mc.getCurrentFps());
+			int slow = Math.max(0, ServerSync.rttTicks() - 5) + (fps >= 20 ? 0 : (int) Math.ceil(20.0 / fps));
+			log("B: allowing " + slow + " ticks more for each answer, at " + fps + " frames a second");
+			check("B: fast with a good pickaxe (" + BoxGrab.lastBoxOutTicks + " ticks out of the chest, answers in " + ServerSync.rttTicks() + ")", BoxGrab.lastBoxOutTicks < (remote ? 80 : 45) + slow * 7);
+			if (!remote) check("B: the box stood as a block only for its confirmed steps (" + serverBlockTicks + " server ticks)", serverBlockTicks <= 14 + slow * 5);
+			check("B: on the ground barely longer than the break and the server's pickup delay (" + BoxGrab.lastGroundTicks + ")", BoxGrab.lastGroundTicks <= (remote ? 60 : 32) + slow * 5);
 			PlayerInventory inv = mc.player.getInventory();
 			boolean same = true;
 			for (int i = 0; i < 9; i++) same &= ItemStack.areEqual(inv.getStack(i), savedHotbar.get(i));
@@ -1089,8 +1252,9 @@ public final class SelfTestGrab {
 			pause(1);
 			pressEnterAndWait();
 			then("O", () -> {
-				timed[which] = BoxGrab.lastTicks;
-				log("O: speed " + speeds[which] + "% took " + BoxGrab.lastTicks + " ticks, box out " + BoxGrab.lastBoxOutTicks);
+				// Its own pauses, not the waits for the server: those vary by more than this on a slow machine.
+				timed[which] = BoxGrab.pausedTicks;
+				log("O: speed " + speeds[which] + "% took " + BoxGrab.lastTicks + " ticks, " + BoxGrab.pausedTicks + " of them its own pauses, box out " + BoxGrab.lastBoxOutTicks);
 				check("O: right at speed " + speeds[which] + "%: " + BoxGrab.lastMessage, BoxGrab.lastOk
 						&& count(Items.TOTEM_OF_UNDYING) == 1 && count(Items.ENDER_PEARL) == 16 && count(Items.FIREWORK_ROCKET) == 64);
 				check("O: box back at speed " + speeds[which] + "%", mc.player.currentScreenHandler.slots.get(5).getStack().isOf(Items.RED_SHULKER_BOX));
@@ -1099,8 +1263,7 @@ public final class SelfTestGrab {
 		}
 		then("O2", () -> {
 			ModConfig.INSTANCE.boxPickerSpeed = 200;
-			// Only the far ends: picking up the drop varies by a few ticks, more than 2x and 5x differ by here.
-			check("O: the slowest setting takes clearly longer (" + timed[0] + " vs " + timed[1] + ", " + timed[2] + ")", timed[0] > timed[1] + 15 && timed[0] > timed[2] + 15);
+			check("O: the slowest setting pauses clearly longer (" + timed[0] + " vs " + timed[1] + ", " + timed[2] + " ticks)", timed[0] > timed[1] + 5 && timed[1] >= timed[2]);
 		});
 
 		part("P");
@@ -1545,8 +1708,10 @@ public final class SelfTestGrab {
 		then("open", () -> openBlock(ground[0]));
 		waitFor("box screen", 100, () -> mc.currentScreen instanceof net.minecraft.client.gui.screen.ingame.ShulkerBoxScreen);
 		pause(3);
+		then("tired", () -> cmd("effect give @s mining_fatigue 60 1"));
+		pause(2);
 		then("press", () -> key(GLFW.GLFW_KEY_G));
-		pause(6);
+		waitFor("digging", 200, () -> BoxGrab.step() != null && BoxGrab.step().name().equals("BREAK") && BoxGrab.holdingBreak());
 		then("fill", () -> {
 			for (int i = 0; i < 9; i++) cmd("item replace entity @s hotbar." + i + " with stone 64");
 			for (int i = 0; i < 27; i++) cmd("item replace entity @s inventory." + i + " with dirt 64");
@@ -2478,6 +2643,36 @@ public final class SelfTestGrab {
 				check("BJ: nothing left on the ground", groundItems() == 0);
 			});
 		}
+
+		// BL: things going wrong for a moment, as they do on a real server. Every time it has to finish the job all the same.
+		part("BL");
+		hiccupRun("BL box shut twice", () -> {
+			shutAfter = 5;
+			shutMidMoves = true;
+			ModConfig.INSTANCE.boxPickerSpeed = 50;
+			shutBoxes = 2;
+		}, true, () -> check("BL box shut twice: it was shut, and went on (" + shutCount + ", " + BoxGrab.lastResumes + ")", shutCount == 2 && BoxGrab.lastResumes == 2));
+		hiccupRun("BL box shut at once", () -> {
+			shutAfter = 0;
+			shutBoxes = 3;
+		}, true, () -> check("BL box shut at once: three times (" + shutCount + ")", shutCount == 3));
+		hiccupRun("BL won't open there", () -> {
+			refusedOpens = 0;
+			refuseOpens = 7;
+		}, true, () -> check("BL won't open there: it began again somewhere else (" + refusedOpens + ", " + BoxGrab.lastRestarts + ")", refusedOpens == 7 && BoxGrab.lastRestarts == 1));
+		hiccupRun("BL chest shut as it began", () -> {
+			shutAfter = 0;
+			shutChests = 1;
+		}, true, () -> check("BL chest shut as it began: it was (" + shutCount + ")", shutCount == 1));
+		hiccupRun("BL clicks lost", () -> BoxGrab.testLoseClicks = 5, true, () -> check("BL clicks lost: five times", BoxGrab.testLoseClicks == 0));
+		hiccupRun("BL a moment's danger", () -> BoxGrab.testGuardTrip = true, true, () -> {});
+		hiccupRun("BL tired", () -> cmd("effect give @s mining_fatigue 120 2"), true, () -> check("BL tired: it really was slow going (" + BoxGrab.lastGroundTicks + " ticks)", BoxGrab.lastGroundTicks > 300));
+		storeHiccup();
+		// Loose items straight from the chest, which shuts in the middle.
+		hiccupRun("BL loose, chest shut", () -> {
+			shutAfter = 2;
+			shutChests = 2;
+		}, false, () -> check("BL loose, chest shut: twice (" + shutCount + ")", shutCount == 2));
 
 		// BI: a storage aisle: one block wide, chests both sides, a low ceiling, boxes from a chest and an ender chest, again and again.
 		part("BI");
