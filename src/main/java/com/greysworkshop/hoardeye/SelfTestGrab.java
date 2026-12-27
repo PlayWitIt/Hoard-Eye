@@ -565,10 +565,19 @@ public final class SelfTestGrab {
 		// The desktop's own pointer events would overwrite where the test puts the mouse, and spin the camera.
 		then("no desktop pointer", () -> {
 			GLFW.glfwSetCursorPosCallback(mc.getWindow().getHandle(), null);
+			// Nor may a key or click meant for another window end up in the test.
+			GLFW.glfwSetKeyCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetCharModsCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetCharCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetMouseButtonCallback(mc.getWindow().getHandle(), null);
+			GLFW.glfwSetScrollCallback(mc.getWindow().getHandle(), null);
 			// Between runs the game mustn't stop because someone's using another window. (BH leaves it on, for the bot to deal with.)
 			mc.options.pauseOnLostFocus = false;
 			// More frames than ticks is all that's needed; the rest of the machine is the server's.
 			mc.options.getMaxFps().setValue(30);
+			// The size every run is timed at, even where the desktop opens new windows maximised.
+			GLFW.glfwRestoreWindow(mc.getWindow().getHandle());
+			GLFW.glfwSetWindowSize(mc.getWindow().getHandle(), 854, 480);
 			// Everything but AK presses Enter once to start.
 			ModConfig.INSTANCE.boxPickerAskFirst = false;
 		});
@@ -1123,6 +1132,7 @@ public final class SelfTestGrab {
 		pick();
 		openChest();
 		openPickerOn(5);
+		then("Q size", () -> check("Q: a few boxes fill the space there is (" + BoxPicker.testFilled() + ", slots of " + BoxPicker.testSlotPixels() + " px)", BoxPicker.testFilled() > 0.85f && BoxPicker.testAllShown()));
 		then("Q0", () -> check("Q: a tab for the loose items and each box (" + BoxPicker.testTabs() + ")", BoxPicker.testTabs() == 3 && !BoxPicker.testIsLoose()));
 		shot("7_manager");
 		clickCell(9, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
@@ -1820,7 +1830,7 @@ public final class SelfTestGrab {
 		});
 		shot("20_main");
 		hit("TAKE");
-		pause(3);
+		drawn();
 		then("AK10", () -> {
 			int[] at = BoxPicker.testButton("CONFIRM_GO");
 			mouseTo(at[0], at[1]);
@@ -2337,7 +2347,26 @@ public final class SelfTestGrab {
 		});
 		pause(40);
 		then("BE speed", () -> log("BE: " + BoxPicker.testDrawTime / 1000 / Math.max(1, BoxPicker.testFrames - frameMark) + " us a frame over " + (BoxPicker.testFrames - frameMark) + " frames, slowest look for a spot " + BoxPicker.slowestCheck + " ms"));
-		then("BE all", () -> check("BE: 16 boxes and the chest, all at once (" + BoxPicker.testTabs() + ")", BoxPicker.testTabs() == 17 && BoxPicker.testAllShown()));
+		then("BE all", () -> check("BE: 16 boxes and the chest, large enough to see (" + BoxPicker.testTabs() + ", slots of " + BoxPicker.testSlotPixels() + " px)",
+				BoxPicker.testTabs() == 17 && BoxPicker.testSlotPixels() >= 18 * 0.75f * mc.getWindow().getHeight() / 270f - 0.1f));
+		then("BE bar", () -> {
+			check("BE: they scroll (" + BoxPicker.testScrolls() + ") only if they don't all fit", BoxPicker.testScrolls() != BoxPicker.testAllShown());
+			if (!BoxPicker.testScrolls()) return;
+			at(BoxPicker.testButton("BAR"));
+			button(GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS, 0);
+			mouseTo(BoxPicker.testButton("BAR")[0], mc.getWindow().getScaledHeight() - 1);
+		});
+		drawn();
+		then("BE bar end", () -> {
+			button(GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE, 0);
+			check("BE: the end of the list, by dragging the bar if there is one, shows the last box", BoxPicker.testShown(16));
+		});
+		shot("22b_many_end");
+		then("BE top", () -> {
+			for (int i = 0; i < 10; i++) key(GLFW.GLFW_KEY_PAGE_UP);
+		});
+		drawn();
+		then("BE top seen", () -> check("BE: Page Up goes back to the first", BoxPicker.testShown(0)));
 		drag(() -> BoxPicker.testCellIn(1, 0), () -> BoxPicker.testInv(22), GLFW.GLFW_MOUSE_BUTTON_LEFT);
 		drop(GLFW.GLFW_MOUSE_BUTTON_LEFT);
 		then("BE type", () -> {
