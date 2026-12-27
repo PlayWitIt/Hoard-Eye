@@ -522,7 +522,7 @@ public final class SelfTestGrab {
 			});
 			// A real refusal from the server's side, as a protection plugin would give.
 			net.fabricmc.fabric.api.event.player.UseBlockCallback.EVENT.register((player, world, hand, hit) ->
-					!world.isClient() && refusePlacing && !(world.getBlockState(hit.getBlockPos()).getBlock() instanceof net.minecraft.block.ChestBlock) ? net.minecraft.util.ActionResult.FAIL : net.minecraft.util.ActionResult.PASS);
+					!world.isClient() && refusePlacing && BoxGrab.isBox(player.getStackInHand(hand)) ? net.minecraft.util.ActionResult.FAIL : net.minecraft.util.ActionResult.PASS);
 			// The box itself refusing to open, a set number of times.
 			net.fabricmc.fabric.api.event.player.UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
 				if (world.isClient() || refuseOpens <= 0 || !(world.getBlockState(hit.getBlockPos()).getBlock() instanceof ShulkerBoxBlock)) return net.minecraft.util.ActionResult.PASS;
@@ -1631,8 +1631,11 @@ public final class SelfTestGrab {
 			cmd("item replace entity @s enderchest.3 with " + KIT);
 			int x = origin.getX(), y = origin.getY(), z = origin.getZ();
 			cmd("fill " + (x - 2) + " " + y + " " + (z - 2) + " " + (x + 1) + " " + y + " " + (z + 2) + " white_carpet");
+			// Carpet is no obstacle any more, so hold it to the far side.
+			BoxGrab.testOnlySpots = cell -> cell.getX() == origin.getX() + 2;
 		});
 		enderRun("AI", far, null);
+		then("AI spots", () -> BoxGrab.testOnlySpots = null);
 		then("AI2", () -> check("AI: the box had to go away from the chest (" + String.valueOf(BoxGrab.spot()) + ")", BoxGrab.spot() != null && BoxGrab.spot().getX() == origin.getX() + 2));
 
 		// AJ: a server that hides chests: this client sees only air where it's standing.

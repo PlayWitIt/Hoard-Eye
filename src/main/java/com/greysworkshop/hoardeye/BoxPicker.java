@@ -272,7 +272,7 @@ public final class BoxPicker {
 		armedDelete = null;
 		focus = Focus.NONE;
 		checkTimer = 0;
-		hasSpot = !BoxGrab.spots(p, client.world).isEmpty();
+		hasSpot = BoxPlace.any(p, client.world, new ItemStack(Items.SHULKER_BOX));
 		searchText.clear();
 		sync();
 		return true;
@@ -411,6 +411,11 @@ public final class BoxPicker {
 		return !a.isEmpty() && !b.isEmpty() && ItemStack.areItemsAndComponentsEqual(a, b);
 	}
 
+	/** What makes two stacks the same thing: the item and everything on it, so two swords with different enchantments aren't. */
+	private static String kind(ItemStack stack) {
+		return id(stack.getItem()) + "|" + stack.getComponentChanges().hashCode();
+	}
+
 	private static String id(Item item) {
 		return Registries.ITEM.getId(item).toString();
 	}
@@ -456,14 +461,14 @@ public final class BoxPicker {
 			if (e.store[i] <= 0) continue;
 			ItemStack s = inventory().getStack(i);
 			if (s.isEmpty()) continue;
-			String key = Fetch.key(s);
+			String key = kind(s);
 			ItemStack have = kinds.get(key);
 			if (have == null) kinds.put(key, s.copyWithCount(e.store[i]));
 			else have.setCount(have.getCount() + e.store[i]);
 		}
 		for (ItemStack x : e.extra) {
-			ItemStack have = kinds.get(Fetch.key(x));
-			if (have == null) kinds.put(Fetch.key(x), x.copy());
+			ItemStack have = kinds.get(kind(x));
+			if (have == null) kinds.put(kind(x), x.copy());
 			else have.setCount(have.getCount() + x.getCount());
 		}
 		return new ArrayList<>(kinds.values());
@@ -477,11 +482,11 @@ public final class BoxPicker {
 		for (Entry e : entries) {
 			b.append(Arrays.toString(e.want)).append(Arrays.toString(e.store));
 			for (Entry inner : e.bundles.values()) b.append(Arrays.toString(inner.want));
-			if (e.loose) for (ItemStack c : e.contents) b.append(Fetch.key(c)).append(c.getCount());
+			if (e.loose) for (ItemStack c : e.contents) b.append(kind(c)).append(c.getCount());
 		}
 		for (int i = 0; i < PlayerInventory.MAIN_SIZE; i++) {
 			ItemStack s = inventory().getStack(i);
-			b.append(s.isEmpty() ? "-" : Fetch.key(s) + s.getCount());
+			b.append(s.isEmpty() ? "-" : kind(s) + s.getCount());
 		}
 		return b.toString();
 	}
@@ -494,10 +499,10 @@ public final class BoxPicker {
 		for (Entry e : entries) {
 			e.extra.clear();
 			e.pins.clear();
-			e.slots = BoxGrab.boxAfter(e.contents, e.want, depositsOf(e));
+			e.slots = BoxSim.boxAfter(e.contents, e.want, depositsOf(e));
 		}
 		invPins.clear();
-		virtualInv = BoxGrab.inventoryAfter(inventory(), buildRequests());
+		virtualInv = BoxSim.inventoryAfter(BoxSim.copyOf(inventory()), buildRequests());
 		syncedSig = signature();
 	}
 
@@ -516,8 +521,8 @@ public final class BoxPicker {
 				int kept = alike ? Math.min(was.getCount(), now.getCount()) : 0;
 				e.want[i] = was.getCount() - kept;
 				if (now.getCount() > kept) {
-					kinds.putIfAbsent(Fetch.key(now), now);
-					gained.merge(Fetch.key(now), now.getCount() - kept, Integer::sum);
+					kinds.putIfAbsent(kind(now), now);
+					gained.merge(kind(now), now.getCount() - kept, Integer::sum);
 				}
 			}
 			for (Map.Entry<String, Integer> g : gained.entrySet()) {
@@ -721,7 +726,7 @@ public final class BoxPicker {
 		if (!p.currentScreenHandler.getCursorStack().isEmpty()) return Text.translatable("hoardeye.picker.cursor");
 		if (!cursor.isEmpty()) return Text.translatable("hoardeye.picker.holding");
 		if (anyBox && !hasSpot) return Text.translatable("hoardeye.picker.no_spot");
-		String sim = BoxGrab.simulate(p.getInventory(), plan);
+		String sim = BoxSim.simulate(BoxSim.copyOf(p.getInventory()), plan);
 		if (sim != null) return Text.translatable(sim);
 		if (anyBox && ModConfig.INSTANCE.boxPickerGuard) {
 			int near = nearestPlayerDistance(client);
@@ -808,7 +813,7 @@ public final class BoxPicker {
 		mouseY = (int) (mouseY / fit);
 		if (checkTimer-- <= 0) {
 			checkTimer = 10;
-			hasSpot = !BoxGrab.spots(client.player, client.world).isEmpty();
+			hasSpot = BoxPlace.any(client.player, client.world, new ItemStack(Items.SHULKER_BOX));
 		}
 		if (draggingSpeed) setSpeedFromMouse(mouseX);
 		if (!typed.isEmpty() && System.currentTimeMillis() - typedAt > TYPE_WINDOW_MS) typed = "";
@@ -980,7 +985,7 @@ public final class BoxPicker {
 	private static void addPicks(Entry e, Map<String, ItemStack> got, Map<String, Integer> gotN) {
 		for (int i = 0; i < e.want.length; i++) {
 			if (e.want[i] <= 0) continue;
-			String key = Fetch.key(e.contents.get(i));
+			String key = kind(e.contents.get(i));
 			got.putIfAbsent(key, e.contents.get(i));
 			gotN.merge(key, e.want[i], Integer::sum);
 		}
@@ -1196,12 +1201,12 @@ public final class BoxPicker {
 			for (int i = 0; i < e.store.length; i++) {
 				if (e.store[i] <= 0) continue;
 				ItemStack s = inventory().getStack(i);
-				put.putIfAbsent(Fetch.key(s), s);
-				putN.merge(Fetch.key(s), e.store[i], Integer::sum);
+				put.putIfAbsent(kind(s), s);
+				putN.merge(kind(s), e.store[i], Integer::sum);
 			}
 			for (ItemStack x2 : e.extra) {
-				put.putIfAbsent(Fetch.key(x2), x2);
-				putN.merge(Fetch.key(x2), x2.getCount(), Integer::sum);
+				put.putIfAbsent(kind(x2), x2);
+				putN.merge(kind(x2), x2.getCount(), Integer::sum);
 			}
 			if (!got.isEmpty()) lines.add(Text.translatable("hoardeye.picker.confirm_take", listOf(got, gotN)).formatted(Formatting.GREEN));
 			if (!put.isEmpty()) lines.add(Text.translatable("hoardeye.picker.confirm_put", listOf(put, putN)).formatted(Formatting.GOLD));
@@ -1574,7 +1579,7 @@ public final class BoxPicker {
 		BoxKits.setLast(pickTotals());
 		ModConfig.save();
 		cancel();
-		BoxGrab.startQueue(client, plan, pinned);
+		BoxGrab.startQueue(client, plan, pinned, java.util.Set.of());
 	}
 
 	// ---- Input ----
