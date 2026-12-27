@@ -313,6 +313,9 @@ public final class BoxPicker {
 		checkSpot(client);
 		searchText.clear();
 		sync();
+		// Before the first frame too: a quick click has to land on what will be there.
+		findAll();
+		layout(on.width, on.height);
 		return true;
 	}
 
@@ -2342,6 +2345,8 @@ public final class BoxPicker {
 	}
 
 	public static void mouseUp(double x, double y) {
+		// Let go before the next frame was drawn: the slot it ended on still counts.
+		if (shiftPainting) shiftPaint(x, y);
 		shiftPainting = false;
 		if (carrying) {
 			carrying = false;

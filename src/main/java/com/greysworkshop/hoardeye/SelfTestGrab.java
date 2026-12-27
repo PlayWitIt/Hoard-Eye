@@ -569,6 +569,9 @@ public final class SelfTestGrab {
 			mc.options.pauseOnLostFocus = false;
 			// More frames than ticks is all that's needed; the rest of the machine is the server's.
 			mc.options.getMaxFps().setValue(30);
+			// The size every run is timed at, even where the desktop opens new windows maximised.
+			GLFW.glfwRestoreWindow(mc.getWindow().getHandle());
+			GLFW.glfwSetWindowSize(mc.getWindow().getHandle(), 854, 480);
 			// Everything but AK presses Enter once to start.
 			ModConfig.INSTANCE.boxPickerAskFirst = false;
 		});
