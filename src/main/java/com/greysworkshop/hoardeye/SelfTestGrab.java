@@ -283,12 +283,24 @@ public final class SelfTestGrab {
 		mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, pos, false));
 	}
 
-	/** The way a person clicks it: on whichever face is really in view. */
+	/**
+	 * The way a person clicks it: on whichever part of it is really in view from where you are by now. The middle of it
+	 * can be behind the next chest once the bot has taken a step to fetch a box.
+	 */
 	private static void openBlockInView(BlockPos pos) {
 		Vec3d eye = mc.player.getEyePos();
-		BlockHitResult ray = mc.world.raycast(new net.minecraft.world.RaycastContext(eye, eye.add(Vec3d.ofCenter(pos).subtract(eye).multiply(1.2)),
-				net.minecraft.world.RaycastContext.ShapeType.OUTLINE, net.minecraft.world.RaycastContext.FluidHandling.NONE, mc.player));
-		mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, ray);
+		BlockHitResult middle = null;
+		for (double off : new double[]{0, 0.2, -0.2, 0.35, -0.35}) for (int axis = 0; axis < 3; axis++) {
+			Vec3d at = Vec3d.ofCenter(pos).add(axis == 0 ? off : 0, axis == 1 ? off : 0, axis == 2 ? off : 0);
+			BlockHitResult ray = mc.world.raycast(new net.minecraft.world.RaycastContext(eye, eye.add(at.subtract(eye).multiply(1.2)),
+					net.minecraft.world.RaycastContext.ShapeType.OUTLINE, net.minecraft.world.RaycastContext.FluidHandling.NONE, mc.player));
+			if (middle == null) middle = ray;
+			if (!ray.getBlockPos().equals(pos)) continue;
+			if (!middle.getBlockPos().equals(pos)) log("from " + mc.player.getEntityPos() + " the middle of " + pos.toShortString() + " is behind " + middle.getBlockPos().toShortString() + ": clicked beside it");
+			mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, ray);
+			return;
+		}
+		check("the block to open is in view: " + pos.toShortString() + " from " + mc.player.getEntityPos(), false);
 	}
 
 	/** A box at slot 3 of an ender chest; clicks it open, takes everything, and it has to end up back in that slot. */
@@ -434,7 +446,10 @@ public final class SelfTestGrab {
 			mouseTo(at[0], at[1]);
 		});
 		pause(2);
-		then("drag press", () -> button(mouseButton, GLFW.GLFW_PRESS, 0));
+		then("drag press", () -> {
+			button(mouseButton, GLFW.GLFW_PRESS, 0);
+			dragged = BoxPicker.testState();
+		});
 		pause(2);
 		then("drag move", () -> {
 			int[] at = to.get();
@@ -443,8 +458,15 @@ public final class SelfTestGrab {
 		pause(3);
 	}
 
+	/** What a drag did, step by step: said when a run that should have begun doesn't. */
+	private static String dragged = "", dropped = "";
+
 	private static void drop(int mouseButton) {
-		then("drop", () -> button(mouseButton, GLFW.GLFW_RELEASE, 0));
+		then("drop", () -> {
+			String before = BoxPicker.testState();
+			button(mouseButton, GLFW.GLFW_RELEASE, 0);
+			dropped = "pressed: " + dragged + "; before letting go: " + before + "; after: " + BoxPicker.testState();
+		});
 		pause(2);
 	}
 
@@ -635,7 +657,9 @@ public final class SelfTestGrab {
 			BoxGrab.lastMessage = "";
 			String before = BoxPicker.isOpen() ? BoxPicker.testGoLabel() + ", problem: " + BoxPicker.testProblem().orElse("none") : "picker shut";
 			key(GLFW.GLFW_KEY_ENTER);
-			check("the bot started (" + before + ")", BoxGrab.running() || !BoxGrab.lastMessage.isEmpty());
+			boolean began = BoxGrab.running() || !BoxGrab.lastMessage.isEmpty();
+			check("the bot started (" + before + ")", began);
+			if (!began) log("last drag: " + dropped + "; now: " + BoxPicker.testState());
 		});
 		then("note spot", () -> usedSpot = BoxGrab.spot());
 		waitFor("the bot to finish", 1200, () -> !BoxGrab.running());
@@ -2692,7 +2716,15 @@ public final class SelfTestGrab {
 		});
 		pause(15);
 		int[][] takes = {{9, 20, 16}, {10, 0, 64}, {26, 33, 64}, {20, 12, 1}};
-		for (boolean ender1 : new boolean[]{false, true}) {
+		// -PgrabRepeat=5 goes round this many times, to catch what only happens now and then.
+		for (int round = 0; round < Integer.getInteger("hoardeye.grabtest.repeat", 1); round++) for (boolean ender1 : new boolean[]{false, true}) {
+			if (round > 0 && !ender1) then("BI refill", () -> {
+				cmd("clear @s");
+				cmd("item replace entity @s hotbar.8 with netherite_pickaxe[enchantments={efficiency:5}]");
+				cmd("item replace block " + (origin.getX() + 1) + " " + origin.getY() + " " + origin.getZ() + " container.5 with " + KIT);
+				cmd("item replace entity @s enderchest.5 with " + KIT);
+			});
+			pause(5);
 			for (int[] take : takes) {
 				String name = "BI " + (ender1 ? "ender chest" : "chest") + " " + take[0] + " to " + take[1];
 				int slot = take[1] + (ender1 ? 1 : 0);
