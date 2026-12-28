@@ -206,6 +206,7 @@
 	"hoardeye.picker.box_changed": "That box moved or changed, so the picker closed.",
 	"hoardeye.grab.step.unequip": "Taking off your gear…",
 	"hoardeye.grab.detail.looking": "Looking for a spot…",
+	"hoardeye.grab.detail.guard": "Holding on until it's safe…",
 	"hoardeye.grab.not_unequipped": "Some of your gear wouldn't come off.",
 	"hoardeye.grab.loose_skipped": "The container couldn't be reopened, so its loose items were left alone.",
 	"hoardeye.grab.why.nothing": "There's nothing in reach to place it against.",

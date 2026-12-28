@@ -124,10 +124,14 @@ public final class BoxGrab {
 	private static final int CLICK_BUDGET = 40;
 	/** A fast player clicks about ten times a second, so one action is 100 ms. At the default 2x the bot does one a tick. */
 	private static final double HUMAN_ACTION_TICKS = 2;
-	private static final int MAX_TAKE_TRIES = 4, MAX_SPOTS = 8, MAX_OPEN_TRIES = 6, MAX_BREAK_TRIES = 5, MAX_REOPEN_TRIES = 12, MAX_FIXES = 3;
+	private static final int MAX_TAKE_TRIES = 6, MAX_SPOTS = 8, MAX_OPEN_TRIES = 6, MAX_BREAK_TRIES = 8, MAX_REOPEN_TRIES = 12, MAX_FIXES = 3;
+	/** How often one part of the plan picks up where it was after its screen was shut, and how often it's begun again from the chest. */
+	private static final int MAX_RESUMES = 4, MAX_RESTARTS = 2;
+	/** How long it holds off for danger to pass, and how long it keeps trying to walk when it can't just now, in ticks. */
+	private static final int GUARD_WAIT = 100, STRAY_WAIT = 60;
 	/** The longest any step waits on a server that has stopped answering before it stops and says where everything is: 30 s. */
 	private static final int GIVE_UP = 600;
-	private static final int OPEN_TIMEOUT = 300, BREAK_TIMEOUT = 600, REOPEN_TIMEOUT = 400;
+	private static final int OPEN_TIMEOUT = 600, BREAK_TIMEOUT = 600, REOPEN_TIMEOUT = 800;
 	/** How long the drop may be out of sight after the break before it counts as gone, and how long picking it up may take. */
 	private static final int DROP_UNSEEN = 100, COLLECT_TIMEOUT = 400;
 	/** How far the bot will walk back to a box it was pushed away from. Further than that and it stops and says where it is. */
@@ -193,6 +197,20 @@ public final class BoxGrab {
 	private static int readyTick = -100;
 	private static double nextAction, pace;
 
+	// ---- Getting over a hiccup ----
+
+	/** The box's screen shut under us: it's being opened again to go on with this part of the moves (null: with the next). */
+	private static boolean resuming, resumeLoose;
+	private static Phase resumePhase;
+	private static int resumes, restarts, stray;
+	/** Something went wrong that's worth another go once the box is safely home, and the notes that then needn't be said. */
+	private static boolean hiccup;
+	private static final List<String> hiccupNotes = new ArrayList<>();
+	/** Where the box wouldn't open: not there again. */
+	private static final Set<BlockPos> avoid = new HashSet<>();
+	/** The part whose container is being opened again before it can begin, and the last one that was done for. */
+	private static Request toStart, reopenedFor;
+
 	// ---- The moves while it's open ----
 
 	private static Phase phase, checking;
@@ -255,6 +273,9 @@ public final class BoxGrab {
 	static boolean lastOk;
 	static String lastMessage = "";
 	static int lastTicks, lastBoxOutTicks, lastGroundTicks;
+	/** How often the last plan went on after a shut screen, and began again; and the ticks its own pauses took. */
+	static int lastResumes, lastRestarts, pausedTicks;
+	private static int pausedAt;
 	/** Self-test: pretend this many placements were refused. */
 	static int testFailPlaces;
 	/** Self-test: only these cells may be used. */
@@ -272,6 +293,11 @@ public final class BoxGrab {
 
 	static Step step() {
 		return step;
+	}
+
+	/** Self-test: in the middle of moving things in or out. */
+	static boolean movingThings() {
+		return step == Step.TRANSFER && stage == Stage.ACT && phase != null;
 	}
 
 	static BlockPos spot() {
@@ -478,6 +504,9 @@ public final class BoxGrab {
 		notes.clear();
 		boxesBack = runNumber = runTotal = 0;
 		stopRequested = queueFailed = anyTidy = grabbing = false;
+		lastResumes = lastRestarts = pausedTicks = restarts = 0;
+		avoid.clear();
+		toStart = reopenedFor = null;
 		timing.setLength(0);
 		BoxHud.clearFlash();
 	}
@@ -500,20 +529,80 @@ public final class BoxGrab {
 			finish(client);
 			return;
 		}
-		runNumber++;
 		ScreenHandler h = p.currentScreenHandler;
+		if (next.container() != null && next != reopenedFor && !stopRequested
+				&& (h == p.playerScreenHandler || next.containerSlots() >= 0 && containerSlotCount(h, p.getInventory()) != next.containerSlots())) {
+			// Its container isn't open (the server shut it between two boxes, say): open it again rather than leave this one out.
+			reopenedFor = next;
+			begin(client, next);
+			toStart = next;
+			go(Step.REOPEN);
+			return;
+		}
+		runNumber++;
 		// Loose items are moved in the container itself: if that couldn't be opened again, whatever is open isn't it.
 		if (next.loose() && (h == p.playerScreenHandler || containerSlotCount(h, p.getInventory()) != next.contents().size())) {
 			notes.add(tr("loose_skipped"));
 			startNext(client);
 			return;
 		}
+		if (!next.loose()) next = whereItIsNow(h, p, next);
 		if (!next.loose() && (next.sourceSlot() >= h.slots.size() || !ItemStack.areEqual(h.slots.get(next.sourceSlot()).getStack(), next.box()))) {
 			notes.add(tr("skipped", next.box().getName()));
 			startNext(client);
 			return;
 		}
 		start(client, next);
+	}
+
+	/** Moved to another slot of the container meanwhile, and only one is exactly it: that's still the box you meant. */
+	private static Request whereItIsNow(ScreenHandler h, ClientPlayerEntity p, Request r) {
+		if (r.sourceIsInventory() || r.sourceSlot() < 0 || r.sourceSlot() < h.slots.size() && ItemStack.areEqual(h.slots.get(r.sourceSlot()).getStack(), r.box())) return r;
+		int at = -1;
+		for (Slot s : h.slots) {
+			if (s.inventory == p.getInventory() || !ItemStack.areEqual(s.getStack(), r.box())) continue;
+			if (at >= 0) return r;
+			at = s.id;
+		}
+		return at < 0 ? r : new Request(at, false, r.inventoryIndex(), r.box(), r.contents(), r.want(), r.container(), r.containerSlots(),
+				r.fromInventoryScreen(), r.deposits(), r.tidy(), r.loose(), r.bundlePicks(), r.pins());
+	}
+
+	/** Something failed that may well work the next time: said only if it's never put right. */
+	private static void hiccup(String note) {
+		hiccup = true;
+		if (notes.contains(note)) return;
+		notes.add(note);
+		hiccupNotes.add(note);
+	}
+
+	/**
+	 * What's left to do of a part that didn't go right, now the box is back in its slot; null if that's nothing, or not
+	 * to be tried again. Only what the server's copy of the box shows is still missing, so nothing is ever taken twice.
+	 */
+	private static Request rest(ScreenHandler h) {
+		if (!hiccup || stopRequested || grabbing || looseRun || restarts >= MAX_RESTARTS || request.box().isEmpty()) return null;
+		if (!request.sourceIsInventory() && request.container() == null || request.sourceSlot() < 0 || request.sourceSlot() >= h.slots.size()) return null;
+		ItemStack box = h.slots.get(request.sourceSlot()).getStack();
+		if (!isBox(box) || !box.isOf(boxItem) || !Objects.equals(box.get(DataComponentTypes.CUSTOM_NAME), boxName)) return null;
+		// Never touched: all of it again.
+		if (ItemStack.areEqual(box, request.box())) return request;
+		// Half done. Counting what went in, or came out of a bundle, can't be told from here; what's still to come out can.
+		if (!boxSecured || !request.deposits().isEmpty() || !request.bundlePicks().isEmpty()) return null;
+		DefaultedList<ItemStack> now = DefaultedList.ofSize(27, ItemStack.EMPTY);
+		ContainerComponent c = box.get(DataComponentTypes.CONTAINER);
+		if (c != null) c.copyTo(now);
+		int[] want = new int[request.want().length];
+		boolean more = false;
+		for (int i = 0; i < want.length && i < 27; i++) {
+			ItemStack was = request.contents().get(i), is = now.get(i);
+			if (request.want()[i] <= 0 || !ItemStack.areItemsAndComponentsEqual(was, is)) continue;
+			want[i] = Math.max(0, is.getCount() - Math.max(0, was.getCount() - request.want()[i]));
+			more |= want[i] > 0;
+		}
+		if (!more) return null;
+		return new Request(request.sourceSlot(), request.sourceIsInventory(), request.inventoryIndex(), box.copy(), List.copyOf(now), want, request.container(),
+				request.containerSlots(), request.fromInventoryScreen(), request.deposits(), request.tidy(), request.loose(), request.bundlePicks(), request.pins());
 	}
 
 	/**
@@ -622,6 +711,12 @@ public final class BoxGrab {
 		boxContents = r.contents();
 		swaps.clear();
 		triedSpots.clear();
+		triedSpots.addAll(avoid);
+		resuming = resumeLoose = hiccup = false;
+		resumePhase = null;
+		resumes = stray = 0;
+		hiccupNotes.clear();
+		toStart = null;
 		place = null;
 		crouchAlways = false;
 		before = inventoryCounts(inv);
@@ -735,6 +830,9 @@ public final class BoxGrab {
 		boxBroken = true;
 		brokenTick = totalTicks;
 		notes.add(tr("broken_by_other", spot.toShortString()));
+		// What you wanted may still be in it: once it's home, on with the rest.
+		hiccup = true;
+		resuming = false;
 		BoxHud.cue(BoxHud.Cue.WARN);
 		tone = BoxHud.Tone.DANGER;
 		HoardEyeClient.LOGGER.warn("Box picker: the box at {} went without us breaking it", spot.toShortString());
@@ -761,6 +859,15 @@ public final class BoxGrab {
 				}
 				if ((!request.sourceIsInventory() && h == p.playerScreenHandler) || request.sourceSlot() >= h.slots.size()
 						|| !ItemStack.areEqual(h.slots.get(request.sourceSlot()).getStack(), request.box())) {
+					if (h == p.playerScreenHandler && request.container() != null && request != reopenedFor && !stopRequested) {
+						// The box didn't move: the container shut in the moment before this began. Open it again and begin then.
+						HoardEyeClient.LOGGER.info("Box picker: the container was shut before the box came out, opening it again");
+						lastResumes++;
+						reopenedFor = toStart = request;
+						runNumber--;
+						go(Step.REOPEN);
+						return;
+					}
 					notes.add(tr("skipped", request.box().getName()));
 					endRun(client, p, true);
 					return;
@@ -812,10 +919,10 @@ public final class BoxGrab {
 				if (ItemStack.areEqual(held, request.box()) && !request.sourceIsInventory() && !was.isEmpty()) {
 					// The hotbar slot wasn't empty on the server, and what was in it went into the chest. Swap back: all as it was.
 					click(client, h, request.sourceSlot(), hotbar, SlotActionType.SWAP);
-					notes.add(tr("desync_swap"));
+					hiccup(tr("desync_swap"));
 					BoxHud.cue(BoxHud.Cue.DESYNC);
 				} else {
-					notes.add(tr("not_taken_out"));
+					hiccup(tr("not_taken_out"));
 				}
 				// Nothing is out: undo any parking, and confirm that too.
 				go(Step.PUT_BACK);
@@ -828,8 +935,10 @@ public final class BoxGrab {
 					go(gearOff.isEmpty() ? Step.PLACE : Step.UNEQUIP);
 					return;
 				}
-				notes.add(tr("not_taken_out"));
-				endRun(client, p, true);
+				hiccup(tr("not_taken_out"));
+				// It's still in the container, which shut: open that again, and have another go.
+				if (request.container() != null) go(Step.REOPEN);
+				else endRun(client, p, true);
 			}
 			default -> stage(Stage.PREPARE);
 		}
@@ -891,7 +1000,14 @@ public final class BoxGrab {
 				// The bot holds the controls and doesn't crouch; give the server the tick it takes to hear that.
 				if (p.isSneaking() || stageTicks < 1) return;
 				// The last moment to change your mind: nothing has left your hands yet.
-				if (stopRequested || guardTripped(p, world)) {
+				boolean danger = guardTripped(p, world);
+				if (danger && !stopRequested && stageTicks < GUARD_WAIT) {
+					// The box is safe in your hand. A knock or someone passing by is soon over: only if it isn't does this stop.
+					detail = tr("detail.guard");
+					tone = BoxHud.Tone.WAITING;
+					return;
+				}
+				if (stopRequested || danger) {
 					if (!stopRequested) {
 						stopRequested = true;
 						queue.clear();
@@ -902,7 +1018,7 @@ public final class BoxGrab {
 				}
 				if (!ItemStack.areEqual(inv.getStack(hotbar), request.box())) {
 					// Not in hand after all (another mod moved it, say): it goes back unplaced.
-					notes.add(tr("not_taken_out"));
+					hiccup(tr("not_taken_out"));
 					go(Step.REOPEN);
 					return;
 				}
@@ -1046,6 +1162,24 @@ public final class BoxGrab {
 					go(Step.REOPEN);
 					return;
 				}
+				if (isOurBoxBlock(world.getBlockState(spot))) {
+					// It stands there after all: the news of it only came later.
+					boxPlaced = true;
+					detail = "";
+					goNow(Step.OPEN);
+					return;
+				}
+				ItemEntity dropped = findDrop(world, p);
+				if (dropped != null && isReturningBox(dropped.getStack())) {
+					// Set down and broken again at once, by something: it's lying right there.
+					boxPlaced = boxBroken = true;
+					brokenTick = totalTicks;
+					beforeBreak = BoxSim.copyOf(inv);
+					hiccup = true;
+					go(Step.COLLECT);
+					return;
+				}
+				if (stageTicks < 20 + ServerSync.rttTicks()) return;
 				// Neither in hand nor standing where it was put. Never guess which box nearby might be it: say so.
 				abort(client, tr("lost_track", where()));
 			}
@@ -1068,7 +1202,9 @@ public final class BoxGrab {
 					return;
 				}
 				if (openTries >= MAX_OPEN_TRIES || ticks > OPEN_TIMEOUT) {
-					notes.add(tr("not_opened"));
+					hiccup(tr("not_opened"));
+					avoid.add(spot);
+					resuming = false;
 					reopenForRoom = false;
 					go(Step.CLOSE);
 					return;
@@ -1120,7 +1256,7 @@ public final class BoxGrab {
 					boxHandler = h;
 					List<ItemStack> now = new ArrayList<>();
 					for (int i = 0; i < 27; i++) now.add(h.slots.get(i).getStack().copy());
-					if (!reopenForRoom && !sameStacks(now, request.contents())) {
+					if (!reopenForRoom && !resuming && !sameStacks(now, request.contents())) {
 						// The plan is checked against what's really there, slot by slot, so a changed box just means less moves.
 						notes.add(tr("contents_changed"));
 						HoardEyeClient.LOGGER.info("Box picker: the box held something other than the plan expected");
@@ -1133,6 +1269,11 @@ public final class BoxGrab {
 					BoxHud.cue(BoxHud.Cue.READY);
 					if (reopenForRoom) {
 						goNow(Step.CLOSE);
+						return;
+					}
+					if (resuming) {
+						resuming = false;
+						resume(client, p);
 						return;
 					}
 					goNow(Step.TRANSFER);
@@ -1193,13 +1334,50 @@ public final class BoxGrab {
 
 	/** The box's screen (or the container's) shut without us: whatever came out came out; on to getting the box back. */
 	private static void closedUnderUs(MinecraftClient client, ClientPlayerEntity p) {
-		notes.add(tr("closed_early"));
+		if (!stopRequested && resumes < MAX_RESUMES && (!looseRun || request.container() != null)) {
+			// Open it again and go on. What had got through by then is seen from the server's copy, and only the rest is done.
+			resumes++;
+			lastResumes++;
+			HoardEyeClient.LOGGER.info("Box picker: the screen was shut during {}, opening it again ({})", phase, resumes);
+			BoxHud.cue(BoxHud.Cue.RETRY);
+			if (p.currentScreenHandler != p.playerScreenHandler) p.closeHandledScreen();
+			resumePhase = phase;
+			nextAction = totalTicks + 2 + resumes * 3;
+			if (looseRun) {
+				resumeLoose = true;
+				reopenTries = 0;
+				go(Step.REOPEN);
+				return;
+			}
+			lastSeenContents();
+			resuming = true;
+			openTries = 0;
+			go(Step.OPEN);
+			return;
+		}
+		hiccup(tr("closed_early"));
 		if (looseRun) {
 			endRun(client, p, true);
 			return;
 		}
 		lastSeenContents();
 		go(Step.CLOSE);
+	}
+
+	/** Open again: on with the moves, after first asking what of them had already been done. */
+	private static void resume(MinecraftClient client, ClientPlayerEntity p) {
+		goNow(Step.TRANSFER);
+		takeTries = 0;
+		phase = resumePhase;
+		if (phase == null) {
+			nextPhase(client, p);
+		} else if (phase == Phase.TIDY || phase == Phase.ARRANGE) {
+			arrangeSkip.clear();
+			arrangePasses = 0;
+			stageNow(Stage.ACT);
+		} else {
+			askServer(p, phase);
+		}
 	}
 
 	/**
@@ -1247,8 +1425,13 @@ public final class BoxGrab {
 		ScreenHandler h = p.currentScreenHandler;
 		phase = stopRequested ? null : phases.poll();
 		stageNow(Stage.ACT);
-		if (phase == null || !workingOn(h)) {
+		if (phase != null && !workingOn(h)) {
+			phases.addFirst(phase);
 			phase = null;
+			closedUnderUs(client, p);
+			return;
+		}
+		if (phase == null) {
 			if (looseRun) endRun(client, p, true);
 			else goNow(Step.CLOSE);
 			return;
@@ -1602,6 +1785,8 @@ public final class BoxGrab {
 		BoxHud.cue(BoxHud.Cue.DESYNC);
 		tone = BoxHud.Tone.WAITING;
 		detail = tr("detail.fixing");
+		// A server that drops clicks may be getting them too fast: slower each time round.
+		if (takeTries > 1) pace = Math.max(pace, takeTries);
 		HoardEyeClient.LOGGER.info("Box picker: the server's copy fell short of the plan, going again ({})", takeTries + 1);
 	}
 
@@ -1756,7 +1941,7 @@ public final class BoxGrab {
 					if (seq < 0 || ServerSync.acked(seq)) broken(p);
 					return;
 				}
-				if (breakTries >= MAX_BREAK_TRIES || ticks > BREAK_TIMEOUT) {
+				if (breakTries >= MAX_BREAK_TRIES || ticks > Math.max(BREAK_TIMEOUT, digTicks(p, world) * 4)) {
 					abort(client, tr("not_broken", spot.toShortString()));
 					return;
 				}
@@ -1823,7 +2008,7 @@ public final class BoxGrab {
 					again = true;
 					return;
 				}
-				if (stageTicks > breakTicks(p.getInventory()) * 2 + 40) {
+				if (stageTicks > digTicks(p, world) * 2 + 40) {
 					cancelBreak(client);
 					stage(Stage.PREPARE);
 					return;
@@ -1854,6 +2039,12 @@ public final class BoxGrab {
 			}
 			default -> stage(Stage.PREPARE);
 		}
+	}
+
+	/** How long the digging takes as things are: in water, off the ground or with Mining Fatigue it's many times longer. */
+	private static int digTicks(ClientPlayerEntity p, ClientWorld world) {
+		float perTick = world.getBlockState(spot).calcBlockBreakingDelta(p, world, spot);
+		return Math.max(breakTicks(p.getInventory()), perTick <= 0 ? 0 : (int) Math.min(6000, Math.ceil(1 / perTick)));
 	}
 
 	private static void broken(ClientPlayerEntity p) {
@@ -1889,7 +2080,13 @@ public final class BoxGrab {
 			// the inventory, so "is there room for the box" is answered from what's really there.
 			if (truthAt != clicksSent) ask(p, true);
 		}
-		if (findReturnedBox(inv) >= 0) {
+		int came = findReturnedBox(inv);
+		if (came >= 0) {
+			// From here on it's known by what it really holds, should that differ from what was last seen in its screen.
+			DefaultedList<ItemStack> holds = DefaultedList.ofSize(27, ItemStack.EMPTY);
+			ContainerComponent inside = inv.getStack(came).get(DataComponentTypes.CONTAINER);
+			if (inside != null) inside.copyTo(holds);
+			boxContents = holds;
 			// Gate 6: the server put it in a slot. The client never guesses a pickup, so this came from the server.
 			boxSecured = true;
 			boxInHandTick = totalTicks;
@@ -1920,7 +2117,10 @@ public final class BoxGrab {
 		}
 		if (drop == null) {
 			// It may be in reach and picked up any moment; out of sight for long, it's gone.
-			if (++dropUnseen > DROP_UNSEEN) abort(client, tr("box_gone", spot.toShortString()));
+			++dropUnseen;
+			// It may be yours already, and only the news of it went missing: ask.
+			if (dropUnseen == DROP_UNSEEN / 3 && p.currentScreenHandler == p.playerScreenHandler) ask(p, true);
+			if (dropUnseen > DROP_UNSEEN) abort(client, tr("box_gone", spot.toShortString()));
 			return;
 		}
 		dropUnseen = 0;
@@ -2007,8 +2207,11 @@ public final class BoxGrab {
 	private static void walkBack(MinecraftClient client, ClientPlayerEntity p, ClientWorld world, BlockPos to) {
 		Vec3d center = Vec3d.ofCenter(to);
 		double eyes = p.getEyeY() - p.getY(), reach = reach(p);
-		if (p.getEyePos().distanceTo(center) > WALK_LIMIT + reach(p)
-				|| !walkTo(p, world, Vec3d.ofBottomCenter(to), n -> n.pos().add(0, eyes, 0).distanceTo(center) < reach - 0.5)) {
+		boolean far = p.getEyePos().distanceTo(center) > WALK_LIMIT + reach;
+		if (!far && walkTo(p, world, Vec3d.ofBottomCenter(to), n -> n.pos().add(0, eyes, 0).distanceTo(center) < reach - 0.5)) {
+			stray = 0;
+		} else if (far || ++stray > STRAY_WAIT) {
+			// In mid-air, or something in the way for a moment, is given time to pass.
 			abort(client, tr("left_box", to.toShortString()));
 			return;
 		}
@@ -2077,9 +2280,14 @@ public final class BoxGrab {
 				// Getting the box may have taken you out of reach of a chest you were already at the edge of.
 				if (distance > reach(p) && canStepBack) {
 					if (!walkTo(p, world, standAt, n -> Math.hypot(n.x() - standAt.x, n.z() - standAt.z) < 0.8 && Math.abs(n.y() - standAt.y) < 1)) {
-						notes.add(tr("not_reopened"));
-						request = withoutContainer(request);
-						go(Step.PUT_BACK);
+						if (++stray > STRAY_WAIT) {
+							notes.add(tr("not_reopened"));
+							request = withoutContainer(request);
+							go(Step.PUT_BACK);
+							return;
+						}
+					} else {
+						stray = 0;
 					}
 					detail = tr("detail.walking");
 					return;
@@ -2120,6 +2328,12 @@ public final class BoxGrab {
 					if (!ServerSync.fullSyncSince(opened, mark) && h.getRevision() == 0) return;
 					if (!matchesContainer(h, p)) {
 						// Something else answered the click: a server's menu. The box doesn't go in there.
+						if (reopenTries < 4) {
+							p.closeHandledScreen();
+							nextAction = totalTicks + 5;
+							stage(Stage.PREPARE);
+							return;
+						}
 						notes.add(tr("wrong_screen"));
 						request = withoutContainer(request);
 						go(Step.PUT_BACK);
@@ -2227,6 +2441,26 @@ public final class BoxGrab {
 		ScreenHandler h = p.currentScreenHandler;
 		switch (stage) {
 			case PREPARE -> {
+				if (toStart != null) {
+					// This was only to open the container of the next part again: begin that now.
+					Request next = toStart;
+					toStart = null;
+					standDown(client, p);
+					if (!stopRequested) queue.addFirst(next);
+					startNext(client);
+					return;
+				}
+				if (resumeLoose) {
+					resumeLoose = false;
+					if (request.container() != null && h.syncId == containerSyncId && matchesContainer(h, p)) {
+						looseHandler = h;
+						resume(client, p);
+						return;
+					}
+					notes.add(tr("closed_early"));
+					endRun(client, p, true);
+					return;
+				}
 				if (!ready()) return;
 				// Undo the shuffling first, newest first, so the hotbar is as it was.
 				for (int i = swaps.size() - 1; i >= 0; i--) {
@@ -2237,6 +2471,9 @@ public final class BoxGrab {
 				swaps.clear();
 				putTarget = -1;
 				int box = boxSecured ? findReturnedBox(inv) : findUnplacedBox(inv);
+				// It never left its slot: the one just like it on you is another one, and yours.
+				if (!boxPlaced && !request.sourceIsInventory() && request.sourceSlot() >= 0 && request.sourceSlot() < h.slots.size() && h.syncId == containerSyncId
+						&& ItemStack.areEqual(h.slots.get(request.sourceSlot()).getStack(), request.box())) box = -1;
 				if (box >= 0) {
 					if (request.sourceIsInventory()) {
 						int from = slotOf(h, inv, box), to = slotOf(h, inv, request.inventoryIndex());
@@ -2273,7 +2510,7 @@ public final class BoxGrab {
 				ItemStack there = putTarget >= 0 && putTarget < h.slots.size() ? h.slots.get(putTarget).getStack() : ItemStack.EMPTY;
 				boolean inPlace = putTarget >= 0 && there.isOf(boxItem) && (isReturningBox(there) || !boxSecured && ItemStack.areEqual(there, request.box()));
 				boolean stillOnMe = (boxSecured ? findReturnedBox(inv) : findUnplacedBox(inv)) >= 0;
-				if (putTarget >= 0 && !inPlace && stillOnMe && putBackTries++ < 2) {
+				if (putTarget >= 0 && !inPlace && stillOnMe && putBackTries++ < 4) {
 					// The server didn't take it: the screen had shut, or opened again. From what's really there now.
 					if (!barrier.screenConfirmed() && request.container() != null) go(Step.REOPEN);
 					else stage(Stage.PREPARE);
@@ -2446,7 +2683,28 @@ public final class BoxGrab {
 
 	/** One part of the plan is over: count what came, hand the view back, and go on to the next part. */
 	private static void endRun(MinecraftClient client, ClientPlayerEntity p, boolean ok) {
+		Request rest = ok ? rest(p.currentScreenHandler) : null;
+		int said = notes.size();
 		tally(p.getInventory());
+		if (rest != null) {
+			// Not all of it worked, but the box is home and nothing is lost: the rest again, and no word about it unless that fails.
+			while (notes.size() > said) notes.remove(notes.size() - 1);
+			notes.removeAll(hiccupNotes);
+			restarts++;
+			lastRestarts++;
+			// The same box comes out again: it counts once.
+			if (returned && boxPlaced) boxesBack--;
+			HoardEyeClient.LOGGER.info("Box picker: that didn't all work, going again from the chest ({})", restarts);
+			anyTidy |= request.tidy();
+			noteTime();
+			standDown(client, p);
+			runNumber--;
+			queue.addFirst(rest);
+			startNext(client);
+			return;
+		}
+		restarts = 0;
+		avoid.clear();
 		lastTicks = totalTicks;
 		lastBoxOutTicks = boxOutTick < 0 ? 0 : (boxBackTick >= 0 ? boxBackTick : totalTicks) - boxOutTick;
 		lastGroundTicks = boxOutTick < 0 || boxInHandTick < 0 ? 0 : boxInHandTick - boxOutTick;
@@ -2602,7 +2860,10 @@ public final class BoxGrab {
 	}
 
 	private static boolean ready() {
-		return totalTicks >= nextAction;
+		if (totalTicks >= nextAction) return true;
+		if (pausedAt != totalTicks) pausedTicks++;
+		pausedAt = totalTicks;
+		return false;
 	}
 
 	private static void acted() {

@@ -802,6 +802,7 @@ public final class BoxPicker {
 	}
 
 	private static void fromScratch() {
+		testRebuilds = ++rebuilds + (cursor.isEmpty() ? "" : " while holding " + cursor);
 		rebuild = false;
 		cursor = ItemStack.EMPTY;
 		carrying = false;
@@ -2551,6 +2552,19 @@ public final class BoxPicker {
 	static int[] testInv(int i) {
 		return pixel(invX(i) + INV_CELL / 2, invY(i) + INV_CELL / 2);
 	}
+
+	/** What the mouse holds and points at, for finding out why a drag came to nothing. */
+	static String testState() {
+		MinecraftClient client = MinecraftClient.getInstance();
+		Cell c = mouseCell();
+		return "open " + isOpen() + ", holding " + cursor + ", carrying " + carrying + ", mouse " + (int) client.mouse.getX() + "," + (int) client.mouse.getY()
+				+ " over " + (c == null ? "nothing" : (c.box == null ? "you " : "card " + entries.indexOf(c.box) + " slot ") + c.i + " with " + grid(c)[c.i])
+				+ ", current " + current + ", undo " + undo.size() + ", rebuilt " + testRebuilds + ", note '" + note + "'";
+	}
+
+	/** How often everything had to be worked out afresh, and why the last time. */
+	static String testRebuilds = "";
+	private static int rebuilds;
 
 	private static int[] cardPixel(int x, int y) {
 		return new int[]{(int) ((gridX + x * zoom) * fit), (int) ((gridY + y * zoom) * fit)};
