@@ -859,6 +859,15 @@ public final class BoxGrab {
 				}
 				if ((!request.sourceIsInventory() && h == p.playerScreenHandler) || request.sourceSlot() >= h.slots.size()
 						|| !ItemStack.areEqual(h.slots.get(request.sourceSlot()).getStack(), request.box())) {
+					if (h == p.playerScreenHandler && request.container() != null && request != reopenedFor && !stopRequested) {
+						// The box didn't move: the container shut in the moment before this began. Open it again and begin then.
+						HoardEyeClient.LOGGER.info("Box picker: the container was shut before the box came out, opening it again");
+						lastResumes++;
+						reopenedFor = toStart = request;
+						runNumber--;
+						go(Step.REOPEN);
+						return;
+					}
 					notes.add(tr("skipped", request.box().getName()));
 					endRun(client, p, true);
 					return;

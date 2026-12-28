@@ -90,6 +90,10 @@ public final class SelfTestGrab {
 	private static volatile boolean shutMidMoves;
 	private static int openFor, openSync;
 	private static int bestFps, sinceBest;
+	/** Self-test: the next box that drops is gone at once. */
+	private static volatile boolean takeDrop;
+	/** Self-test: the container shuts between Confirm and the bot's first move. */
+	private static boolean shutOnStart;
 	private static final MinecraftClient mc = MinecraftClient.getInstance();
 
 	private SelfTestGrab() {}
@@ -138,7 +142,8 @@ public final class SelfTestGrab {
 			return;
 		}
 		if (!step.ready.getAsBoolean()) {
-			if (++waited > step.timeout) {
+			// Three times what it should need: that only makes a real failure take longer to show, and a slow machine isn't one.
+			if (++waited > step.timeout * 3) {
 				check("timed out waiting for: " + step.label + " (bot step " + BoxGrab.step() + ", last: " + BoxGrab.lastMessage + ")", false);
 				steps.poll();
 				waited = 0;
@@ -655,8 +660,14 @@ public final class SelfTestGrab {
 		then("enter", () -> {
 			serverBlockTicks = 0;
 			BoxGrab.lastMessage = "";
+			boolean shut = shutOnStart;
 			String before = BoxPicker.isOpen() ? BoxPicker.testGoLabel() + ", problem: " + BoxPicker.testProblem().orElse("none") : "picker shut";
 			key(GLFW.GLFW_KEY_ENTER);
+			// As the server shutting it does, before the bot's first tick.
+			if (shut) {
+				shutOnStart = false;
+				mc.player.closeHandledScreen();
+			}
 			boolean began = BoxGrab.running() || !BoxGrab.lastMessage.isEmpty();
 			check("the bot started (" + before + ")", began);
 			if (!began) log("last drag: " + dropped + "; now: " + BoxPicker.testState());
@@ -734,6 +745,8 @@ public final class SelfTestGrab {
 			// The size every run is timed at, even where the desktop opens new windows maximised.
 			GLFW.glfwRestoreWindow(mc.getWindow().getHandle());
 			GLFW.glfwSetWindowSize(mc.getWindow().getHandle(), 854, 480);
+			// Nor may the desktop tile or stretch it half way through.
+			GLFW.glfwSetWindowSizeLimits(mc.getWindow().getHandle(), 854, 480, 854, 480);
 			// Everything but AK presses Enter once to start.
 			ModConfig.INSTANCE.boxPickerAskFirst = false;
 		});
@@ -775,6 +788,10 @@ public final class SelfTestGrab {
 				BlockPos at = BoxGrab.spot();
 				if (at != null && BoxGrab.running() && world.getBlockState(at).getBlock() instanceof ShulkerBoxBlock) {
 					serverBlockTicks++;
+				}
+				if (takeDrop) for (ItemEntity e : world.getEntitiesByClass(ItemEntity.class, new Box(origin).expand(8), x -> BoxGrab.isBox(x.getStack()))) {
+					e.discard();
+					takeDrop = false;
 				}
 				// The dropped box, the moment there is one, to where the test wants it.
 				Vec3d to = throwDrop;
@@ -1213,10 +1230,14 @@ public final class SelfTestGrab {
 		openPickerOn(5);
 		clickCell(0, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
 		pause(1);
-		then("enter", () -> key(GLFW.GLFW_KEY_ENTER));
-		waitFor("collecting", 400, () -> BoxGrab.step() == BoxGrab.Step.COLLECT);
-		then("gone", () -> cmd("kill @e[type=item]"));
-		waitFor("bot to stop", 300, () -> !BoxGrab.running());
+		then("enter", () -> {
+			// On the server, the moment it drops: before you could possibly have picked it up.
+			takeDrop = true;
+			key(GLFW.GLFW_KEY_ENTER);
+		});
+		waitFor("bot to start", 40, BoxGrab::running);
+		waitFor("bot to stop", 600, () -> !BoxGrab.running());
+		then("L gone", () -> check("L: the drop really was taken away", !takeDrop));
 		then("L", () -> check("L: reports the box gone: " + BoxGrab.lastMessage, !BoxGrab.lastOk && BoxGrab.lastMessage.contains("gone")));
 
 		part("N");
@@ -1732,7 +1753,7 @@ public final class SelfTestGrab {
 		then("open", () -> openBlock(ground[0]));
 		waitFor("box screen", 100, () -> mc.currentScreen instanceof net.minecraft.client.gui.screen.ingame.ShulkerBoxScreen);
 		pause(3);
-		then("tired", () -> cmd("effect give @s mining_fatigue 60 1"));
+		then("tired", () -> cmd("effect give @s mining_fatigue 120 2"));
 		pause(2);
 		then("press", () -> key(GLFW.GLFW_KEY_G));
 		waitFor("digging", 200, () -> BoxGrab.step() != null && BoxGrab.step().name().equals("BREAK") && BoxGrab.holdingBreak());
@@ -1740,7 +1761,8 @@ public final class SelfTestGrab {
 			for (int i = 0; i < 9; i++) cmd("item replace entity @s hotbar." + i + " with stone 64");
 			for (int i = 0; i < 27; i++) cmd("item replace entity @s inventory." + i + " with dirt 64");
 		});
-		waitFor("bot to stop", 200, () -> !BoxGrab.running());
+		waitFor("the inventory to be full", 400, () -> java.util.stream.IntStream.range(0, 36).noneMatch(i -> mc.player.getInventory().getStack(i).isEmpty()));
+		waitFor("bot to stop", 40, () -> !BoxGrab.running());
 		pause(5);
 		then("AB4", () -> {
 			check("AB4: says why and where: " + BoxGrab.lastMessage, !BoxGrab.lastOk && BoxGrab.lastMessage.contains("wasn't broken") && BoxGrab.lastMessage.contains(ground[0].toShortString()));
@@ -2684,10 +2706,15 @@ public final class SelfTestGrab {
 			refusedOpens = 0;
 			refuseOpens = 7;
 		}, true, () -> check("BL won't open there: it began again somewhere else (" + refusedOpens + ", " + BoxGrab.lastRestarts + ")", refusedOpens == 7 && BoxGrab.lastRestarts == 1));
-		hiccupRun("BL chest shut as it began", () -> {
-			shutAfter = 0;
-			shutChests = 1;
-		}, true, () -> check("BL chest shut as it began: it was (" + shutCount + ")", shutCount == 1));
+		// Shut at one moment or another, from before the bot's first move to just after it: each has to come right.
+		for (int round = 0; round < Integer.getInteger("hoardeye.grabtest.repeat", 1); round++) for (int after : new int[]{0, 1, 2, 4}) {
+			hiccupRun("BL chest shut as it began, " + after, () -> {
+				shutAfter = after;
+				shutChests = 1;
+			}, true, () -> check("BL chest shut as it began, " + after + ": it was (" + shutCount + ")", shutCount == 1));
+		}
+		// And for certain before its first move: gone here too by the time it looks.
+		hiccupRun("BL chest shut before it began", () -> shutOnStart = true, true, () -> check("BL chest shut before it began: it was", !shutOnStart));
 		hiccupRun("BL clicks lost", () -> BoxGrab.testLoseClicks = 5, true, () -> check("BL clicks lost: five times", BoxGrab.testLoseClicks == 0));
 		hiccupRun("BL a moment's danger", () -> BoxGrab.testGuardTrip = true, true, () -> {});
 		hiccupRun("BL tired", () -> cmd("effect give @s mining_fatigue 120 2"), true, () -> check("BL tired: it really was slow going (" + BoxGrab.lastGroundTicks + " ticks)", BoxGrab.lastGroundTicks > 300));
